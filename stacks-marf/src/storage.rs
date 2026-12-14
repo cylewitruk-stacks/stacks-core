@@ -2679,13 +2679,15 @@ impl<T: MarfTrieId> TrieStorageConnection<'_, T> {
         root_hash_res
     }
 
+    /// Borrow the cached hashes only for the block that produced them.
+    pub(crate) fn cached_ancestor_hashes(&self, bhh: &T) -> Option<&[TrieHash]> {
+        let (block, hashes) = self.data.trie_ancestor_hash_bytes_cache.as_ref()?;
+        (block == bhh).then_some(hashes.as_slice())
+    }
+
+    /// Return an owned copy for callers that retain the hashes while changing blocks.
     pub fn check_cached_ancestor_hashes_bytes(&mut self, bhh: &T) -> Option<Vec<TrieHash>> {
-        if let Some((ref cached_bhh, ref cached_bytes)) = self.data.trie_ancestor_hash_bytes_cache {
-            if cached_bhh == bhh {
-                return Some(cached_bytes.clone());
-            }
-        }
-        None
+        self.cached_ancestor_hashes(bhh).map(<[TrieHash]>::to_vec)
     }
 
     #[cfg(test)]

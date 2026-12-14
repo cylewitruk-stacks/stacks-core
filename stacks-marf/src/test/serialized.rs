@@ -101,7 +101,13 @@ fn serialized_extension_contract(#[case] marf_opts: &MARFOpenOpts) {
         let mut tx = marf.begin_tx().unwrap();
         tx.with_conn(|conn| {
             conn.open_block(&PLACEHOLDER).unwrap();
-            Trie::get_trie_ancestor_hashes_bytes(conn).unwrap();
+            let hashes = Trie::get_trie_root_ancestor_hashes_bytes(conn, &parent_root).unwrap();
+            assert!(hashes.len() > 1);
+            assert_eq!(
+                Trie::get_trie_root_hash(conn, &parent_root).unwrap(),
+                TrieHash::from_data_array(&hashes)
+            );
+            assert!(conn.cached_ancestor_hashes(&PARENT).is_none());
             assert!(conn
                 .check_cached_ancestor_hashes_bytes(&PLACEHOLDER)
                 .is_some());

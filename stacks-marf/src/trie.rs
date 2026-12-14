@@ -834,21 +834,22 @@ impl Trie {
     pub fn get_trie_ancestor_hashes_bytes<T: MarfTrieId>(
         storage: &mut TrieStorageConnection<T>,
     ) -> Result<Vec<TrieHash>, Error> {
-        let (cur_block_header, cur_block_id) = storage.get_cur_block_and_id();
-        if let Some(cached_ancestor_hashes_bytes) =
-            storage.check_cached_ancestor_hashes_bytes(&cur_block_header)
-        {
-            Ok(cached_ancestor_hashes_bytes)
-        } else {
-            let result = Trie::inner_get_trie_ancestor_hashes_bytes(storage);
-            if let Ok(ref result) = result {
-                storage.set_cached_ancestor_hashes_bytes(&cur_block_header, result.clone());
-            }
+        Ok(Self::ancestor_hashes(storage)?.to_vec())
+    }
 
-            // restore
-            storage.open_block_maybe_id(&cur_block_header, cur_block_id)?;
-            result
+    /// Restore the original block before lending its ancestor hashes to the caller.
+    fn ancestor_hashes<'a, T: MarfTrieId>(
+        storage: &'a mut TrieStorageConnection<T>,
+    ) -> Result<&'a [TrieHash], Error> {
+        let (block, id) = storage.get_cur_block_and_id();
+        if storage.cached_ancestor_hashes(&block).is_none() {
+            let hashes = Self::inner_get_trie_ancestor_hashes_bytes(storage);
+            storage.open_block_maybe_id(&block, id)?;
+            storage.set_cached_ancestor_hashes_bytes(&block, hashes?);
         }
+        Ok(storage
+            .cached_ancestor_hashes(&block)
+            .expect("ancestor cache populated for the current block"))
     }
 
     /// Calculate the bytes of the ancestor root hashes of this trie, plus the current trie's root.
@@ -861,8 +862,10 @@ impl Trie {
             "Calculate Trie hash from root node digest {:?}",
             children_root_hash
         );
-        let mut ancestor_bytes = Trie::get_trie_ancestor_hashes_bytes(storage)?;
-        ancestor_bytes.insert(0, *children_root_hash);
+        let ancestors = Self::ancestor_hashes(storage)?;
+        let mut ancestor_bytes = Vec::with_capacity(1 + ancestors.len());
+        ancestor_bytes.push(*children_root_hash);
+        ancestor_bytes.extend_from_slice(ancestors);
 
         trace!(
             "Trie ancestor bytes for root hash calculation: {:?}",
@@ -879,11 +882,16 @@ impl Trie {
         storage: &mut TrieStorageConnection<T>,
         children_root_hash: &TrieHash,
     ) -> Result<TrieHash, Error> {
-        let hashes = Trie::get_trie_root_ancestor_hashes_bytes(storage, children_root_hash)?;
-        match hashes.as_slice() {
-            [single_hash] => Ok(*single_hash),
-            multiple_hashes => Ok(TrieHash::from_data_array(multiple_hashes)),
+        let ancestors = Self::ancestor_hashes(storage)?;
+        if ancestors.is_empty() {
+            return Ok(*children_root_hash);
         }
+        let mut hasher = TrieHasher::new();
+        hasher.update(children_root_hash);
+        for hash in ancestors {
+            hasher.update(hash);
+        }
+        Ok(TrieHash(hasher.finalize().into()))
     }
 
     /// Unwind a [`TrieCursor`] to update the Merkle root of the trie.

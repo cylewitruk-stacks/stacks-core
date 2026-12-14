@@ -1,0 +1,1 @@
+Hash cached MARF ancestors directly without copying the hash list for each root calculation.
