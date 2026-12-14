@@ -1,0 +1,1 @@
+Reuse recently decoded Nakamoto reward sets across lookups of the same reward-set block.

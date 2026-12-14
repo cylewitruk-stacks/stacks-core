@@ -15,10 +15,11 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::prelude::*;
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::{fs, io};
 
 use clarity::vm::analysis::analysis_db::AnalysisDatabase;
@@ -117,6 +118,41 @@ pub struct StacksChainState {
     pub unconfirmed_state: Option<UnconfirmedState>,
     pub fault_injection: StacksChainStateFaults,
     marf_opts: Option<MARFOpenOpts>,
+    /// Recently used decoded Nakamoto reward sets for this open chainstate.
+    decoded_reward_sets: DecodedRewardSetCache,
+}
+
+/// A small cache of committed reward sets, keyed by the block that wrote each set.
+#[derive(Default)]
+struct DecodedRewardSetCache {
+    /// Most recently used writer block IDs and their decoded sets.
+    entries: VecDeque<(StacksBlockId, Arc<RewardSet>)>,
+}
+
+impl DecodedRewardSetCache {
+    /// Bound the number of cycles and competing forks retained per chainstate.
+    const CAPACITY: usize = 4;
+
+    /// Return a shared decoded set and move it to the front of the cache.
+    fn get(&mut self, block_id: &StacksBlockId) -> Option<Arc<RewardSet>> {
+        let position = self.entries.iter().position(|(id, _)| id == block_id)?;
+        let entry = self
+            .entries
+            .remove(position)
+            .expect("cache position must exist");
+        let result = Arc::clone(&entry.1);
+        self.entries.push_front(entry);
+        Some(result)
+    }
+
+    /// Retain a committed set, evicting the least recently used entry.
+    fn insert(&mut self, block_id: StacksBlockId, reward_set: Arc<RewardSet>) {
+        if let Some(position) = self.entries.iter().position(|(id, _)| id == &block_id) {
+            self.entries.remove(position);
+        }
+        self.entries.push_front((block_id, reward_set));
+        self.entries.truncate(Self::CAPACITY);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2018,6 +2054,7 @@ impl StacksChainState {
             unconfirmed_state: None,
             fault_injection: StacksChainStateFaults::new(),
             marf_opts,
+            decoded_reward_sets: DecodedRewardSetCache::default(),
         };
 
         let mut receipts = vec![];
@@ -2115,6 +2152,23 @@ impl StacksChainState {
 
     pub fn db(&self) -> &DBConn {
         self.state_index.sqlite_conn()
+    }
+
+    /// Reuse a decoded reward set by the immutable block ID that wrote it.
+    pub fn get_reward_set_cached(
+        &mut self,
+        block_id: &StacksBlockId,
+    ) -> Result<Option<Arc<RewardSet>>, Error> {
+        if let Some(reward_set) = self.decoded_reward_sets.get(block_id) {
+            return Ok(Some(reward_set));
+        }
+        let Some(reward_set) = NakamotoChainState::get_reward_set(self.db(), block_id)? else {
+            return Ok(None);
+        };
+        let reward_set = Arc::new(reward_set);
+        self.decoded_reward_sets
+            .insert(block_id.clone(), Arc::clone(&reward_set));
+        Ok(Some(reward_set))
     }
 
     /// Begin processing an epoch's transactions within the context of a chainstate transaction
@@ -2939,6 +2993,29 @@ pub mod test {
     use super::*;
     use crate::chainstate::stacks::*;
     use crate::util_lib::boot::boot_code_test_addr;
+
+    /// Competing forks never alias, even across promotions and eviction.
+    #[test]
+    fn cache_keeps_forks_distinct_and_evicts_lru() {
+        let mut cache = DecodedRewardSetCache::default();
+        let first = Arc::new(RewardSet::empty());
+        cache.insert(StacksBlockId([1; 32]), Arc::clone(&first));
+        assert!(Arc::ptr_eq(
+            &cache.get(&StacksBlockId([1; 32])).unwrap(),
+            &first
+        ));
+        for id in 2..=4 {
+            cache.insert(StacksBlockId([id; 32]), Arc::new(RewardSet::empty()));
+        }
+        cache.get(&StacksBlockId([1; 32]));
+        cache.insert(StacksBlockId([5; 32]), Arc::new(RewardSet::empty()));
+        assert!(cache.get(&StacksBlockId([2; 32])).is_none());
+        assert!(Arc::ptr_eq(
+            &cache.get(&StacksBlockId([1; 32])).unwrap(),
+            &first
+        ));
+        assert_eq!(cache.entries.len(), DecodedRewardSetCache::CAPACITY);
+    }
 
     #[test]
     fn test_instantiate_chainstate() {
