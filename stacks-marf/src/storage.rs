@@ -39,7 +39,8 @@ use crate::cache::*;
 use crate::file::{TrieFile, TrieFileNodeHashReader};
 use crate::marf::MARFOpenOpts;
 use crate::node::{
-    is_backptr, set_backptr, TrieCowPtr, TrieNode, TrieNodeID, TrieNodePatch, TrieNodeType, TriePtr,
+    is_backptr, set_backptr, TrieCowPtr, TrieCursor, TrieNode, TrieNodeID, TrieNodePatch,
+    TrieNodeType, TriePtr,
 };
 use crate::trie::Trie;
 use crate::{
@@ -1485,6 +1486,9 @@ pub struct TrieStorageTransientData<T: MarfTrieId> {
     /// query more than once.
     trie_ancestor_hash_bytes_cache: Option<(T, Vec<TrieHash>)>,
 
+    /// Empty traversal buffers reused by the next read, including after a failed lookup.
+    pub(crate) read_cursor: Option<TrieCursor<T>>,
+
     /// Is the trie opened read-only?
     readonly: bool,
 
@@ -1713,6 +1717,7 @@ impl<T: MarfTrieId> TrieFileStorage<T> {
             write_leaf_count: 0,
 
             trie_ancestor_hash_bytes_cache: None,
+            read_cursor: None,
 
             readonly: true,
             unconfirmed: self.unconfirmed(),
@@ -1888,6 +1893,7 @@ impl<T: MarfTrieId> TrieFileStorage<T> {
                 write_leaf_count: 0,
 
                 trie_ancestor_hash_bytes_cache: None,
+                read_cursor: None,
 
                 readonly,
                 unconfirmed,
@@ -1978,6 +1984,7 @@ impl<T: MarfTrieId> TrieFileStorage<T> {
                 write_leaf_count: 0,
 
                 trie_ancestor_hash_bytes_cache: None,
+                read_cursor: None,
 
                 readonly: true,
                 unconfirmed: self.unconfirmed(),
@@ -2038,6 +2045,7 @@ impl<'a, T: MarfTrieId> TrieStorageTransaction<'a, T> {
                 write_leaf_count: 0,
 
                 trie_ancestor_hash_bytes_cache: None,
+                read_cursor: None,
 
                 readonly: true,
                 unconfirmed: self.unconfirmed(),
@@ -2509,6 +2517,32 @@ impl<'a, T: MarfTrieId> TrieStorageTransaction<'a, T> {
 }
 
 impl<T: MarfTrieId> TrieStorageConnection<'_, T> {
+    /// Temporarily lend traversal buffers to a lookup without borrowing the storage backend.
+    pub(crate) fn with_read_cursor<R>(
+        &mut self,
+        path: &TrieHash,
+        read: impl FnOnce(&mut Self, &mut TrieCursor<T>) -> R,
+    ) -> R {
+        let root = self.root_trieptr();
+        let mut cursor = match self.data.read_cursor.take() {
+            Some(mut cursor) => {
+                cursor.path = *path;
+                cursor.node_ptrs.push(root);
+                cursor
+            }
+            None => TrieCursor::new(path, root),
+        };
+        let result = read(self, &mut cursor);
+        cursor.nodes.clear();
+        cursor.node_ptrs.clear();
+        cursor.block_hashes.clear();
+        cursor.index = 0;
+        cursor.node_path_index = 0;
+        cursor.last_error = None;
+        self.data.read_cursor = Some(cursor);
+        result
+    }
+
     pub fn readonly(&self) -> bool {
         self.data.readonly
     }

@@ -1,0 +1,1 @@
+Reuse MARF traversal and pointer decoding buffers and skip node copies on ordinary read-only steps. Backpointer traversal still retains nodes during the lookup.

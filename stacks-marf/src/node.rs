@@ -876,13 +876,18 @@ impl<T: MarfTrieId> TrieCursor<T> {
         node: &TrieNodeType,
         block_hash: &T,
     ) -> Result<Option<TriePtr>, CursorError> {
-        // can only be called if we called the appropriate "repair" method or if there is no error
+        self.nodes.push(node.clone());
+        self.advance(node, block_hash)
+    }
+
+    /// Follow a compressed path without retaining a node copy for a later write.
+    pub(crate) fn advance(
+        &mut self,
+        node: &TrieNodeType,
+        block_hash: &T,
+    ) -> Result<Option<TriePtr>, CursorError> {
         assert!(self.last_error.is_none());
-
         trace!("cursor: walk: node = {:?} block = {:?}", node, block_hash);
-
-        // walk this node
-        self.nodes.push((*node).clone());
         self.node_path_index = 0;
 
         if self.index >= self.path.len() {

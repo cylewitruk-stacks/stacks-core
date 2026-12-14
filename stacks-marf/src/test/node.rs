@@ -5436,3 +5436,27 @@ fn test_get_node_max_byte_len() {
     assert!(get_node_max_byte_len(TrieNodeID::Empty as u8, false).is_err());
     assert!(get_node_max_byte_len(TrieNodeID::Patch as u8, false).is_err());
 }
+
+/// The unused suffix of a previous record cannot repair truncated input.
+#[test]
+fn reusable_pointer_bytes_reject_short_reads() {
+    let node = TrieNode256::new(&[1, 2, 3]);
+    let mut bytes = Vec::new();
+    node.write_bytes(&mut bytes).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            TrieNode256::from_bytes(&mut Cursor::new(&bytes)).unwrap(),
+            node
+        );
+        let id = TrieNodeID::Node256 as u8;
+        let compressed = set_compressed(id);
+        for short in [
+            vec![id],
+            vec![id, 1],
+            vec![compressed, 1],
+            [vec![compressed, SPARSE_PTR_BITMAP_MARKER, 1], vec![0; 31]].concat(),
+        ] {
+            assert!(TrieNode256::from_bytes(&mut Cursor::new(short)).is_err());
+        }
+    }
+}

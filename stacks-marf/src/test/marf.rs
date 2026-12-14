@@ -2619,3 +2619,33 @@ fn test_for_each_leaf_callback_error_propagates() {
         "callback should have been called exactly once"
     );
 }
+
+/// Reuse traversal buffers across failed reads, fork switches and backpointers.
+#[test]
+fn reusable_cursor_recovers_after_missing_key() {
+    let mut marf = MARF::from_storage(
+        TrieFileStorage::new_memory(MARFOpenOpts::default().with_compression(true)).unwrap(),
+    );
+    let parent = BlockHeaderHash([1; 32]);
+    let tip = BlockHeaderHash([2; 32]);
+    marf.begin(&BlockHeaderHash::sentinel(), &parent).unwrap();
+    marf.insert("a", 1u32.into()).unwrap();
+    marf.commit().unwrap();
+    marf.begin(&parent, &tip).unwrap();
+    marf.insert("b", 2u32.into()).unwrap();
+    marf.commit().unwrap();
+    for _ in 0..3 {
+        assert_eq!(marf.get(&tip, "a").unwrap(), Some(1u32.into()));
+        assert_eq!(marf.get(&parent, "b").unwrap(), None);
+        assert_eq!(marf.get(&tip, "b").unwrap(), Some(2u32.into()));
+        let storage = marf.borrow_storage_backend();
+        let cursor = storage.transient_data().read_cursor.as_ref().unwrap();
+        assert!(cursor.node_ptrs.capacity() > 0);
+        assert!(
+            cursor.node_ptrs.is_empty()
+                && cursor.nodes.is_empty()
+                && cursor.block_hashes.is_empty()
+        );
+        assert!(cursor.last_error.is_none());
+    }
+}

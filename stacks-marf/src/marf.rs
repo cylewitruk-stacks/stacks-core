@@ -1061,84 +1061,40 @@ impl<T: MarfTrieId> MARF<T> {
     }
 
     /// Walk down this MARF at the given block hash, resolving backptrs to previous tries.
-    /// Return the cursor and the last node visited.
-    /// s will point to the block in which the leaf was found, or the last block visited.
+    /// The caller has opened the tip and seeded the cursor with its root.
     fn walk(
         storage: &mut TrieStorageConnection<T>,
-        block_hash: &T,
-        path: &TrieHash,
-    ) -> Result<(TrieCursor<T>, TrieNodeType), Error> {
-        storage.open_block(block_hash)?;
-
-        let mut cursor = TrieCursor::new(path, storage.root_trieptr());
-
+        cursor: &mut TrieCursor<T>,
+    ) -> Result<TrieNodeType, Error> {
         // walk to insertion point
         let mut node = Trie::read_root_nohash(storage).inspect_err(|_e| {
-            test_debug!("Failed to read root of {block_hash:?}: {_e:?}");
+            test_debug!(
+                "Failed to read root of {:?}: {_e:?}",
+                storage.get_cur_block()
+            );
         })?;
 
         for _ in 0..(cursor.path.len() + 1) {
-            match Trie::walk_from_nohash(storage, &node, &mut cursor) {
-                Ok(node_info_opt) => {
-                    match node_info_opt {
-                        Some((_, next_node)) => {
-                            // end-of-node-path, and found a child.
-                            // keep walking
-                            node = next_node;
-                            continue;
-                        }
-                        None => {
-                            // end of path.  Must be at a leaf.
-                            if clear_backptr(cursor.ptr().id()) != TrieNodeID::Leaf as u8 {
-                                trace!("Out-of-path but encountered at {:?}", &cursor.ptr());
-                                return Err(Error::CorruptionError(
-                                    "Non-leaf encountered at end of path".to_string(),
-                                ));
-                            }
-
-                            trace!("Cursor reached leaf {node:?}");
-                            return Ok((cursor, node));
-                        }
+            match cursor.advance(&node, &storage.get_cur_block()) {
+                Ok(Some(ptr)) => node = storage.read_nodetype_nohash(&ptr)?,
+                Ok(None) => {
+                    if clear_backptr(cursor.ptr().id()) != TrieNodeID::Leaf as u8 {
+                        return Err(Error::CorruptionError(
+                            "Non-leaf encountered at end of path".to_string(),
+                        ));
                     }
+                    assert_eq!(cursor.block_hashes.len() + 1, cursor.node_ptrs.len());
+                    assert!(cursor.eop());
+                    return Ok(node);
                 }
-                Err(e) => {
-                    match e {
-                        Error::CursorError(cursor_error) => {
-                            match cursor_error {
-                                CursorError::PathDiverged => {
-                                    // we're done -- path diverged.  No backptr-walking can help us.
-                                    trace!("Path diverged -- we're done.");
-                                    return Err(Error::NotFoundError);
-                                }
-                                CursorError::ChrNotFound => {
-                                    // we're done -- end-of-node-path, but no child node.
-                                    // Not even a backptr.
-                                    trace!("ChrNotFound encountered -- node does not exist");
-                                    return Err(Error::NotFoundError);
-                                }
-                                CursorError::BackptrEncountered(ptr) => {
-                                    // at intermediate node whose child is not present in this trie.
-                                    // try to shunt to the prior node that has the child itself.
-                                    let (next_node, _, next_node_ptr, _) =
-                                        MARF::walk_backptr(storage, &node, ptr.chr(), &mut cursor)?;
-
-                                    // finish taking the step
-                                    cursor.repair_backptr_finish(
-                                        &next_node_ptr,
-                                        storage.get_cur_block(),
-                                    );
-
-                                    // keep going
-                                    node = next_node;
-                                    continue;
-                                }
-                            }
-                        }
-                        _ => {
-                            // some other error (e.g. I/O error)
-                            return Err(e);
-                        }
-                    }
+                Err(CursorError::PathDiverged | CursorError::ChrNotFound) => {
+                    return Err(Error::NotFoundError)
+                }
+                Err(CursorError::BackptrEncountered(ptr)) => {
+                    let (next_node, _, next_ptr, _) =
+                        Self::walk_backptr(storage, &node, ptr.chr(), cursor)?;
+                    cursor.repair_backptr_finish(&next_ptr, storage.get_cur_block());
+                    node = next_node;
                 }
             }
         }
@@ -1179,21 +1135,11 @@ impl<T: MarfTrieId> MARF<T> {
         })?;
 
         // a NotFoundError _here_ means that the key doesn't exist in this view
-        let (cursor, node) = MARF::walk(storage, block_hash, path).inspect_err(|_e| {
-            trace!("Failed to look up key {block_hash:?} {path:?}: {_e:?}");
-        })?;
-
-        // both of these get caught by get_by_key and turned into Ok(None)
-        //   and a lot of downstream code seems to depend on that behavior, but
-        //   should these two different cases be differentiable?
-
-        if cursor.block_hashes.len() + 1 != cursor.node_ptrs.len() {
-            trace!("cursor.block_hashes = {:?}", &cursor.block_hashes);
-            trace!("cursor.node_ptrs = {:?}", cursor.node_ptrs);
-            panic!();
-        }
-
-        assert!(cursor.eop());
+        let node = storage
+            .with_read_cursor(path, Self::walk)
+            .inspect_err(|_e| {
+                trace!("Failed to look up key {block_hash:?} {path:?}: {_e:?}");
+            })?;
 
         // out of path and reached the end.
         match node {

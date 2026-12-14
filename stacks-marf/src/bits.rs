@@ -15,6 +15,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 /// This file contains low-level methods for reading and manipulating Trie node data.
+use std::cell::Cell;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 
 use sha2::{Digest, Sha512_256 as TrieHasher};
@@ -222,6 +223,38 @@ pub fn ptrs_from_bytes<R: Read + Seek>(
     r: &mut R,
     ptrs_buf: &mut [TriePtr],
 ) -> Result<u8, Error> {
+    thread_local! {
+        /// Take ownership across user-provided reads so nested decoders cannot alias this buffer.
+        static POINTER_BYTES: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+    }
+    let mut bytes = POINTER_BYTES.take();
+    let result = decode_ptrs(node_id, r, ptrs_buf, &mut bytes);
+    POINTER_BYTES.set(bytes);
+    result
+}
+
+/// Restrict each decode to one complete pointer within the bytes just read.
+fn pointer_bytes(
+    bytes: &[u8],
+    offset: usize,
+    encoded_size: impl FnOnce(u8) -> usize,
+) -> Result<&[u8], Error> {
+    let Some(&id) = bytes.get(offset) else {
+        return Err(Error::CorruptionError("Missing trie pointer".into()));
+    };
+    bytes
+        .get(offset..)
+        .and_then(|remaining| remaining.get(..encoded_size(id)))
+        .ok_or_else(|| Error::CorruptionError("Truncated trie pointer".into()))
+}
+
+/// Decode only the initialized prefix returned by the reader, even after a larger record.
+fn decode_ptrs<R: Read + Seek>(
+    node_id: u8,
+    r: &mut R,
+    ptrs_buf: &mut [TriePtr],
+    bytes: &mut Vec<u8>,
+) -> Result<u8, Error> {
     let cleared_node_id = clear_ctrl_bits(node_id);
     if TrieNodeID::from_u8(cleared_node_id).is_none() {
         error!("Bad node ID {:x}", node_id);
@@ -249,7 +282,11 @@ pub fn ptrs_from_bytes<R: Read + Seek>(
     // A patch can encode at most one diff per child slot in this node, so its
     // diff list is bounded by `num_ptrs`.
     let patch_overhead = max_ptr_size + 1;
-    let mut bytes = vec![0u8; 1 + num_ptrs * max_ptr_size + patch_overhead];
+    let required = 1 + num_ptrs * max_ptr_size + patch_overhead;
+    if bytes.len() < required {
+        bytes.resize(required, 0);
+    }
+    let bytes = bytes.get_mut(..required).ok_or(Error::OverflowError)?;
     let mut offset = 0;
     loop {
         let nr = match r.read(
@@ -395,10 +432,11 @@ pub fn ptrs_from_bytes<R: Read + Seek>(
                         },
                         cursor
                     );
-                    *next_ptrs_buf =
-                        TriePtr::from_bytes_compressed(ptr_bytes.get(cursor..).ok_or_else(
-                            || Error::CorruptionError("ptr_bytes runs short".into()),
-                        )?);
+                    *next_ptrs_buf = TriePtr::from_bytes_compressed(pointer_bytes(
+                        ptr_bytes,
+                        cursor,
+                        TriePtr::compressed_size_for_id,
+                    )?);
                     cursor = cursor
                         .checked_add(next_ptrs_buf.compressed_size())
                         .ok_or_else(|| Error::OverflowError)?;
@@ -430,11 +468,11 @@ pub fn ptrs_from_bytes<R: Read + Seek>(
                 let next_ptrs_buf = ptrs_buf
                     .get_mut(nextptr)
                     .ok_or_else(|| Error::CorruptionError("ptrs_buf runs short".into()))?;
-                *next_ptrs_buf = TriePtr::from_bytes_compressed(
-                    ptr_bytes
-                        .get(cursor..)
-                        .ok_or_else(|| Error::CorruptionError("ptr_bytes runs short".into()))?,
-                );
+                *next_ptrs_buf = TriePtr::from_bytes_compressed(pointer_bytes(
+                    ptr_bytes,
+                    cursor,
+                    TriePtr::compressed_size_for_id,
+                )?);
                 cursor = cursor
                     .checked_add(next_ptrs_buf.compressed_size())
                     .ok_or_else(|| Error::OverflowError)?;
@@ -463,11 +501,11 @@ pub fn ptrs_from_bytes<R: Read + Seek>(
         trace!("Node {} has uncompressed ptrs", cleared_nid);
         let mut cursor = 0;
         for ptr_slot in ptrs_buf.iter_mut() {
-            let (ptr, bytes_read) = TriePtr::from_bytes(
-                ptr_bytes
-                    .get(cursor..)
-                    .ok_or_else(|| Error::CorruptionError("ptr_bytes runs short".into()))?,
-            );
+            let (ptr, bytes_read) = TriePtr::from_bytes(pointer_bytes(
+                ptr_bytes,
+                cursor,
+                TriePtr::encoded_size_for_id,
+            )?);
             *ptr_slot = ptr;
             cursor = cursor
                 .checked_add(bytes_read)
