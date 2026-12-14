@@ -1,0 +1,1 @@
+Skip repeated offset map lookups when reading consecutive nodes in the same MARF blob.

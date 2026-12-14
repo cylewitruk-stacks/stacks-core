@@ -14,6 +14,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
@@ -157,17 +158,45 @@ fn read_blob_header_chunk<T: MarfTrieId + Send + Sync>(
 /// Mapping between block IDs and trie offsets
 pub type TrieIdOffsets = HashMap<u32, u64>;
 
+/// Keep the current blob offset next to the full lookup table for repeated node reads.
+#[derive(Default)]
+struct BlobOffsets {
+    /// Previously resolved offsets, indexed by MARF block ID.
+    entries: TrieIdOffsets,
+    /// Last offset read or installed, including an explicit replacement.
+    current: Option<(u32, u64)>,
+}
+
+impl BlobOffsets {
+    /// Resolve an offset and promote it on a block switch.
+    fn get(&mut self, id: u32, db: &Connection) -> Result<u64, Error> {
+        if let Some((block, offset)) = self.current {
+            if block == id {
+                return Ok(offset);
+            }
+        }
+        let offset = match self.entries.entry(id) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => {
+                *entry.insert(trie_sql::get_external_trie_offset_length(db, id)?.0)
+            }
+        };
+        self.current = Some((id, offset));
+        Ok(offset)
+    }
+}
+
 /// Handle to a flat file containing Trie blobs
 pub struct TrieFileDisk {
     fd: File,
     path: String,
-    trie_offsets: TrieIdOffsets,
+    trie_offsets: BlobOffsets,
 }
 
 /// Handle to a flat in-memory buffer containing Trie blobs (used for testing)
 pub struct TrieFileRAM {
     fd: Cursor<Vec<u8>>,
-    trie_offsets: TrieIdOffsets,
+    trie_offsets: BlobOffsets,
 }
 
 /// This is flat-file storage for a MARF's tries.  All tries are stored as contiguous byte arrays
@@ -192,7 +221,7 @@ impl TrieFile {
         Ok(TrieFile::Disk(TrieFileDisk {
             fd,
             path: path.to_string(),
-            trie_offsets: TrieIdOffsets::new(),
+            trie_offsets: BlobOffsets::default(),
         }))
     }
 
@@ -200,7 +229,7 @@ impl TrieFile {
     fn new_ram() -> TrieFile {
         TrieFile::RAM(TrieFileRAM {
             fd: Cursor::new(vec![]),
-            trie_offsets: TrieIdOffsets::new(),
+            trie_offsets: BlobOffsets::default(),
         })
     }
 
@@ -249,7 +278,7 @@ impl TrieFile {
         let TrieFile::Disk(disk) = self else {
             return;
         };
-        let Some(&blob_offset) = disk.trie_offsets.get(&block_id) else {
+        let Some(&blob_offset) = disk.trie_offsets.entries.get(&block_id) else {
             return;
         };
         let Some(abs) = blob_offset.checked_add(in_block_ptr) else {
@@ -517,33 +546,24 @@ impl NodeHashReader for TrieFileNodeHashReader<'_> {
 }
 
 impl TrieFile {
-    /// Cache a known trie blob offset.
-    pub(super) fn cache_trie_offset(&mut self, block_id: u32, offset: u64) {
-        let offsets_cache = match self {
-            TrieFile::RAM(ref mut ram) => &mut ram.trie_offsets,
-            TrieFile::Disk(ref mut disk) => &mut disk.trie_offsets,
-        };
-        offsets_cache.insert(block_id, offset);
+    /// Access the offset cache for either type of backing store.
+    fn offsets(&mut self) -> &mut BlobOffsets {
+        match self {
+            Self::RAM(ram) => &mut ram.trie_offsets,
+            Self::Disk(disk) => &mut disk.trie_offsets,
+        }
     }
 
-    /// Determine the file offset in the TrieFile where a serialized trie starts.
-    /// The offsets are stored in the given DB, and are cached indefinitely once loaded.
+    /// Cache a known trie blob offset.
+    pub(super) fn cache_trie_offset(&mut self, block_id: u32, offset: u64) {
+        let offsets = self.offsets();
+        offsets.entries.insert(block_id, offset);
+        offsets.current = Some((block_id, offset));
+    }
+
+    /// Determine the file offset where a serialized trie starts.
     pub fn get_trie_offset(&mut self, db: &Connection, block_id: u32) -> Result<u64, Error> {
-        let offset_opt = match self {
-            TrieFile::RAM(ref ram) => ram.trie_offsets.get(&block_id),
-            TrieFile::Disk(ref disk) => disk.trie_offsets.get(&block_id),
-        };
-        match offset_opt {
-            Some(offset) => Ok(*offset),
-            None => {
-                let (offset, _length) = trie_sql::get_external_trie_offset_length(db, block_id)?;
-                match self {
-                    TrieFile::RAM(ref mut ram) => ram.trie_offsets.insert(block_id, offset),
-                    TrieFile::Disk(ref mut disk) => disk.trie_offsets.insert(block_id, offset),
-                };
-                Ok(offset)
-            }
-        }
+        self.offsets().get(block_id, db)
     }
 
     /// Obtain a TrieHash for a node, given its block ID and pointer

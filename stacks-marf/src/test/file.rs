@@ -313,3 +313,22 @@ fn test_bulk_read_blob_headers_sorted_empty_returns_empty() {
         assert!(headers.is_empty());
     });
 }
+
+/// Switching blocks and replacing a cached offset must update the fast path.
+#[test]
+fn current_blob_offset_tracks_replacements() {
+    let db = Connection::open_in_memory().unwrap();
+    let mut blobs = TrieFile::from_db_path(":memory:", false).unwrap();
+    blobs.cache_trie_offset(1, 0);
+    blobs.cache_trie_offset(2, 400);
+    for id in [1, 1, 2, 2, 1] {
+        assert_eq!(
+            blobs.get_trie_offset(&db, id).unwrap(),
+            if id == 1 { 0 } else { 400 }
+        );
+    }
+    blobs.cache_trie_offset(1, 900);
+    assert_eq!(blobs.get_trie_offset(&db, 1).unwrap(), 900);
+    assert!(blobs.get_trie_offset(&db, 3).is_err());
+    assert_eq!(blobs.get_trie_offset(&db, 1).unwrap(), 900);
+}
