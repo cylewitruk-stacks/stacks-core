@@ -634,18 +634,26 @@ impl TriePtr {
         block_map: &mut M,
         w: &mut W,
     ) -> Result<(), Error> {
-        w.write_all(&[self.id(), self.chr()])?;
-
-        if is_backptr(self.id()) {
-            w.write_all(
+        let hash = if is_backptr(self.id()) {
+            Some(
                 block_map
-                    .get_block_hash_caching(self.back_block())
-                    .expect("Block identifier {} refered to an unknown block. Consensus failure.")
+                    .get_block_hash_caching(self.back_block())?
                     .as_bytes(),
-            )?;
+            )
         } else {
-            w.write_all(&[0; BLOCK_HEADER_HASH_ENCODED_SIZE])?;
-        }
+            None
+        };
+        self.write_consensus_bytes_with_block_hash(hash, w)
+    }
+
+    /// Write pointer metadata using an already resolved backpointer identity.
+    fn write_consensus_bytes_with_block_hash<W: Write>(
+        &self,
+        block_hash: Option<&[u8]>,
+        w: &mut W,
+    ) -> Result<(), Error> {
+        w.write_all(&[self.id(), self.chr()])?;
+        w.write_all(block_hash.unwrap_or(&[0; BLOCK_HEADER_HASH_ENCODED_SIZE]))?;
         Ok(())
     }
 
@@ -2327,6 +2335,24 @@ macro_rules! with_node {
 }
 
 impl TrieNodeType {
+    /// Encode branch metadata, reusing the backpointer hashes in child commitments.
+    pub(crate) fn write_consensus_bytes_with_child_hashes<W: Write>(
+        &self,
+        child_hashes: &[TrieHash],
+        w: &mut W,
+    ) -> Result<(), Error> {
+        assert!(!self.is_leaf());
+        assert_eq!(child_hashes.len(), self.ptrs().len());
+        w.write_all(&[self.id()])?;
+        for (ptr, hash) in self.ptrs().iter().zip(child_hashes) {
+            ptr.write_consensus_bytes_with_block_hash(
+                is_backptr(ptr.id()).then_some(hash.as_bytes()),
+                w,
+            )?;
+        }
+        write_path_to_bytes(self.path_bytes(), w)
+    }
+
     pub fn is_leaf(&self) -> bool {
         matches!(self, TrieNodeType::Leaf(_))
     }

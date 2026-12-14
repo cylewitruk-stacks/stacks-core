@@ -1,0 +1,1 @@
+Compute each backpointer commitment once and reuse it in consensus encoding while sealing without cloning nodes.
