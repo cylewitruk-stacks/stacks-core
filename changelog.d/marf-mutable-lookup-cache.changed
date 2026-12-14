@@ -1,0 +1,1 @@
+Reuse up to 2,048 recent lookup results per mutable MARF trie and invalidate changed keys on writes.

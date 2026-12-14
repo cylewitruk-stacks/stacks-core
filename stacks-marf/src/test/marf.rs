@@ -2619,3 +2619,95 @@ fn test_for_each_leaf_callback_error_propagates() {
         "callback should have been called exactly once"
     );
 }
+
+/// Repeated lookups avoid storage reads, including misses, while updates invalidate only their key.
+#[test]
+fn mutable_lookup_cache_tracks_writes_and_forks() {
+    let mut marf =
+        MARF::from_storage(TrieFileStorage::new_memory(MARFOpenOpts::default()).unwrap());
+    let parent = BlockHeaderHash([1; 32]);
+    let tip = BlockHeaderHash([2; 32]);
+    marf.begin(&BlockHeaderHash::sentinel(), &parent).unwrap();
+    marf.insert("original", 1u32.into()).unwrap();
+    marf.commit().unwrap();
+    marf.begin(&parent, &tip).unwrap();
+    for _ in 0..2 {
+        assert_eq!(marf.get(&tip, "original").unwrap(), Some(1u32.into()));
+        assert_eq!(marf.get(&tip, "new").unwrap(), None);
+    }
+    marf.insert("new", 2u32.into()).unwrap();
+    marf.borrow_storage_backend().stats();
+    assert_eq!(marf.get(&tip, "original").unwrap(), Some(1u32.into()));
+    assert_eq!(marf.borrow_storage_backend().stats().0, 0);
+    assert_eq!(marf.get(&tip, "new").unwrap(), Some(2u32.into()));
+    marf.insert_batch(
+        &["original".into(), "new".into()],
+        vec![3u32.into(), 4u32.into()],
+    )
+    .unwrap();
+    assert_eq!(marf.get(&tip, "original").unwrap(), Some(3u32.into()));
+    assert_eq!(marf.get(&tip, "new").unwrap(), Some(4u32.into()));
+    assert_eq!(marf.get(&parent, "original").unwrap(), Some(1u32.into()));
+    marf.drop_current();
+    marf.begin(&parent, &tip).unwrap();
+    assert_eq!(marf.get(&tip, "original").unwrap(), Some(1u32.into()));
+    assert_eq!(marf.get(&tip, "new").unwrap(), None);
+}
+
+/// Failed writes cannot restore a possibly stale result.
+#[test]
+fn mutable_lookup_cache_discards_failed_update() {
+    let mut marf =
+        MARF::from_storage(TrieFileStorage::new_memory(MARFOpenOpts::default()).unwrap());
+    let tip = BlockHeaderHash([1; 32]);
+    marf.begin(&BlockHeaderHash::sentinel(), &tip).unwrap();
+    let path = TrieHash::from_key("missing");
+    assert_eq!(marf.get(&tip, "missing").unwrap(), None);
+    let mut tx = marf.begin_tx().unwrap();
+    assert_eq!(tx.storage.cached_result(&tip, &path), Some(None));
+    let failure = tx
+        .storage
+        .with_key_update(&tip, &path, |_| Err::<(), _>(Error::NotFoundError));
+    assert_matches!(failure, Err(Error::NotFoundError));
+    assert!(tx.storage.cached_result(&tip, &path).is_none());
+}
+
+/// Reopening a view and aborting transactions must never carry results into another snapshot.
+#[test]
+fn mutable_lookup_cache_resets_on_abort() {
+    let mut marf =
+        MARF::from_storage(TrieFileStorage::new_memory(MARFOpenOpts::default()).unwrap());
+    let tip = BlockHeaderHash([1; 32]);
+    marf.begin(&BlockHeaderHash::sentinel(), &tip).unwrap();
+    let path = TrieHash::from_key("a");
+    marf.insert("a", 9u32.into()).unwrap();
+    for explicit in [false, true] {
+        assert_eq!(marf.get(&tip, "a").unwrap(), Some(9u32.into()));
+        assert!(marf
+            .borrow_storage_backend()
+            .cached_result(&tip, &path)
+            .is_some());
+        assert_matches!(marf.reopen_connection().err(), Some(Error::InProgressError));
+        let tx = marf.borrow_storage_transaction();
+        if explicit {
+            tx.rollback();
+        } else {
+            drop(tx);
+        }
+        assert!(marf
+            .borrow_storage_backend()
+            .cached_result(&tip, &path)
+            .is_none());
+    }
+    marf.commit().unwrap();
+    assert!(marf
+        .reopen_connection()
+        .unwrap()
+        .connection()
+        .cached_result(&tip, &path)
+        .is_none());
+    assert_eq!(
+        marf.get_with_proof(&tip, "a").unwrap().unwrap().0,
+        MARFValue::from(9u32)
+    );
+}

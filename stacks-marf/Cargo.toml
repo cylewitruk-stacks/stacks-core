@@ -10,6 +10,7 @@ name = "stacks_marf"
 path = "src/lib.rs"
 
 [dependencies]
+hashlink = "0.12.2"
 rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_derive = { workspace = true }

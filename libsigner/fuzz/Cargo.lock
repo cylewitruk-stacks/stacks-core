@@ -1509,6 +1509,7 @@ dependencies = [
 name = "stacks-marf"
 version = "4.1.0"
 dependencies = [
+ "hashlink",
  "nix",
  "rusqlite",
  "serde",

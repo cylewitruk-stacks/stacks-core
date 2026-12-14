@@ -1217,28 +1217,30 @@ impl<T: MarfTrieId> MARF<T> {
         leaf_value: &TrieLeaf,
         update_skiplist: bool,
     ) -> Result<(), Error> {
-        let mut value = leaf_value.clone();
-        let mut cursor = MARF::walk_cow(storage, block_hash, path)?;
+        storage.with_key_update(block_hash, path, |storage| {
+            let mut value = leaf_value.clone();
+            let mut cursor = MARF::walk_cow(storage, block_hash, path)?;
 
-        if cursor.block_hashes.len() + 1 != cursor.node_ptrs.len() {
-            trace!("c.block_hashes = {:?}", &cursor.block_hashes);
-            trace!("c.node_ptrs = {:?}", cursor.node_ptrs);
-            panic!();
-        }
+            if cursor.block_hashes.len() + 1 != cursor.node_ptrs.len() {
+                trace!("c.block_hashes = {:?}", &cursor.block_hashes);
+                trace!("c.node_ptrs = {:?}", cursor.node_ptrs);
+                panic!();
+            }
 
-        debug!(
-            "MARF Insert in {block_hash}: '{path}' = '{}' (...{:?})",
-            leaf_value.data, &leaf_value.path
-        );
+            debug!(
+                "MARF Insert in {block_hash}: '{path}' = '{}' (...{:?})",
+                leaf_value.data, &leaf_value.path
+            );
 
-        Trie::add_value(storage, &mut cursor, &mut value)?;
+            Trie::add_value(storage, &mut cursor, &mut value)?;
 
-        if update_skiplist {
-            Trie::update_root_hash(storage, &cursor)?;
-        } else {
-            Trie::update_root_node_hash(storage, &cursor)?;
-        }
-        Ok(())
+            if update_skiplist {
+                Trie::update_root_hash(storage, &cursor)?;
+            } else {
+                Trie::update_root_node_hash(storage, &cursor)?;
+            }
+            Ok(())
+        })
     }
 
     pub fn insert_leaf(
@@ -1302,6 +1304,10 @@ impl<T: MarfTrieId> MARF<T> {
     ) -> Result<Option<MARFValue>, Error> {
         let (cur_block_hash, cur_block_id) = storage.get_cur_block_and_id();
 
+        if let Some(result) = storage.cached_result(block_hash, path) {
+            storage.check_historical_read_allowed(block_hash)?;
+            return Ok(result);
+        }
         let result = MARF::get_path(storage, block_hash, path).or_else(|e| match e {
             Error::NotFoundError => Ok(None),
             _ => Err(e),
@@ -1315,7 +1321,9 @@ impl<T: MarfTrieId> MARF<T> {
                 warn!("Result of failed path lookup '{path}': {result:?}");
             })?;
 
-        result.map(|option_result| option_result.map(|leaf| leaf.data))
+        let value = result?.map(|leaf| leaf.data);
+        storage.cache_result(block_hash, *path, value.clone());
+        Ok(value)
     }
 
     /// Load up a MARF value by key, given a handle to the storage connection and a tip to work off

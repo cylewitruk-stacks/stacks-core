@@ -20,6 +20,7 @@ use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::{fmt, fs, io, mem};
 
+use hashlink::LruCache;
 use rusqlite::{Connection, OpenFlags, Transaction};
 use sha2::Digest;
 use stacks_common::codec::StacksMessageCodec;
@@ -43,7 +44,7 @@ use crate::node::{
 };
 use crate::trie::Trie;
 use crate::{
-    trie_sql, BlockMap, ClarityMarfTrieId, Error, MarfDataEntry, MarfTrieId, TrieHasher,
+    trie_sql, BlockMap, ClarityMarfTrieId, Error, MARFValue, MarfDataEntry, MarfTrieId, TrieHasher,
     MAX_PATCH_DEPTH,
 };
 
@@ -384,6 +385,8 @@ impl<T: MarfTrieId> UncommittedState<T> {
 /// to persistent storage (see `dump_consume`/`dump_compressed_consume`).
 #[derive(Clone)]
 pub struct TrieRAM<T: MarfTrieId> {
+    /// Logical results for this mutable trie only. Raw node writes discard all entries.
+    results: TrieResults,
     data: Vec<(TrieNodeType, TrieHash)>,
     block_header: T,
     readonly: bool,
@@ -445,6 +448,7 @@ impl DumpPtr {
 impl<T: MarfTrieId> TrieRAM<T> {
     pub fn new(block_header: &T, capacity_hint: usize, parent: &T) -> TrieRAM<T> {
         TrieRAM {
+            results: TrieResults::default(),
             data: Vec::with_capacity(capacity_hint),
             block_header: block_header.clone(),
             readonly: false,
@@ -462,6 +466,7 @@ impl<T: MarfTrieId> TrieRAM<T> {
     /// Inner method to instantiate a TrieRAM from existing Trie data.
     fn from_data(block_header: T, data: Vec<(TrieNodeType, TrieHash)>, parent: T) -> TrieRAM<T> {
         TrieRAM {
+            results: TrieResults::default(),
             data,
             block_header,
             readonly: false,
@@ -485,8 +490,10 @@ impl<T: MarfTrieId> TrieRAM<T> {
     ///
     /// Do not call directly; instead, use `with_reinstated_data()`.
     fn move_to(&mut self) -> TrieRAM<T> {
+        self.results.0 = None;
         let moved_data = mem::take(&mut self.data);
         TrieRAM {
+            results: TrieResults::default(),
             data: moved_data,
             block_header: self.block_header.clone(),
             readonly: self.readonly,
@@ -1200,6 +1207,7 @@ impl<T: MarfTrieId> TrieRAM<T> {
             return Err(Error::ReadOnlyError);
         }
 
+        self.results.0 = None;
         self.data.clear();
         Ok(())
     }
@@ -1278,6 +1286,7 @@ impl<T: MarfTrieId> TrieRAM<T> {
             node
         );
 
+        self.results.0 = None;
         self.write_count += 1;
         let node_index = node_array_ptr as usize;
         if let Some(existing_node) = self.data.get_mut(node_index) {
@@ -1485,6 +1494,9 @@ pub struct TrieStorageTransientData<T: MarfTrieId> {
     /// query more than once.
     trie_ancestor_hash_bytes_cache: Option<(T, Vec<TrieHash>)>,
 
+    /// Left set by explicit and implicit rollbacks until the next storage borrow.
+    pending_lookup_reset: bool,
+
     /// Is the trie opened read-only?
     readonly: bool,
 
@@ -1603,6 +1615,15 @@ fn marf_sqlite_open<P: AsRef<Path>>(
 }
 
 impl<T: MarfTrieId> TrieStorageTransientData<T> {
+    /// Discard results from a transaction that did not finish committing.
+    fn reset_aborted_lookups(&mut self) {
+        if mem::take(&mut self.pending_lookup_reset) {
+            if let Some((_, trie)) = &mut self.uncommitted_writes {
+                trie.trie_ram_mut().results.0 = None;
+            }
+        }
+    }
+
     /// Target the transient data to a particular block, and optionally its block ID
     fn set_block(&mut self, bhh: T, id: Option<u32>) {
         trace!("set_block({},{:?})", &bhh, &id);
@@ -1678,6 +1699,7 @@ impl<T: MarfTrieId> TrieFileStorage<T> {
     }
 
     pub fn connection(&mut self) -> TrieStorageConnection<'_, T> {
+        self.data.reset_aborted_lookups();
         TrieStorageConnection {
             db: SqliteConnection::ConnRef(&self.db),
             db_path: &self.db_path,
@@ -1713,6 +1735,7 @@ impl<T: MarfTrieId> TrieFileStorage<T> {
             write_leaf_count: 0,
 
             trie_ancestor_hash_bytes_cache: None,
+            pending_lookup_reset: false,
 
             readonly: true,
             unconfirmed: self.unconfirmed(),
@@ -1746,6 +1769,8 @@ impl<T: MarfTrieId> TrieFileStorage<T> {
         }
         let tx = tx_begin_immediate(&mut self.db)?;
 
+        self.data.reset_aborted_lookups();
+        self.data.pending_lookup_reset = true;
         Ok(TrieStorageTransaction {
             serialized_lock: None,
             connection: TrieStorageConnection {
@@ -1888,6 +1913,7 @@ impl<T: MarfTrieId> TrieFileStorage<T> {
                 write_leaf_count: 0,
 
                 trie_ancestor_hash_bytes_cache: None,
+                pending_lookup_reset: false,
 
                 readonly,
                 unconfirmed,
@@ -1978,6 +2004,7 @@ impl<T: MarfTrieId> TrieFileStorage<T> {
                 write_leaf_count: 0,
 
                 trie_ancestor_hash_bytes_cache: None,
+                pending_lookup_reset: false,
 
                 readonly: true,
                 unconfirmed: self.unconfirmed(),
@@ -2038,6 +2065,7 @@ impl<'a, T: MarfTrieId> TrieStorageTransaction<'a, T> {
                 write_leaf_count: 0,
 
                 trie_ancestor_hash_bytes_cache: None,
+                pending_lookup_reset: false,
 
                 readonly: true,
                 unconfirmed: self.unconfirmed(),
@@ -2451,6 +2479,23 @@ impl<'a, T: MarfTrieId> TrieStorageTransaction<'a, T> {
         Ok(())
     }
 
+    /// Isolate the cache during a logical write. Other keys survive only on success.
+    /// Dropping the detached cache also handles early returns and unwinding.
+    pub(crate) fn with_key_update<R>(
+        &mut self,
+        block: &T,
+        path: &TrieHash,
+        write: impl FnOnce(&mut Self) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        let mut results = self.writable_results(block).and_then(Option::take);
+        let value = write(self)?;
+        if let (Some(cache), Some(slot)) = (&mut results, self.writable_results(block)) {
+            cache.remove(path);
+            *slot = results;
+        }
+        Ok(value)
+    }
+
     pub fn sqlite_tx(&self) -> &Transaction<'a> {
         match &self.connection.db {
             SqliteConnection::Tx(ref tx) => tx,
@@ -2477,6 +2522,7 @@ impl<'a, T: MarfTrieId> TrieStorageTransaction<'a, T> {
         match self.connection.db {
             SqliteConnection::Tx(tx) => {
                 tx.commit().expect("CORRUPTION: Failed to commit MARF");
+                self.connection.data.pending_lookup_reset = false;
             }
             SqliteConnection::ConnRef(_) => {
                 unreachable!(
@@ -2508,7 +2554,51 @@ impl<'a, T: MarfTrieId> TrieStorageTransaction<'a, T> {
     }
 }
 
+/// Bounded positive and negative logical lookups for the current writable tip.
+type LookupResults = LruCache<TrieHash, Option<MARFValue>>;
+
+/// Scratch state belongs to one trie and must never be copied into a reopened view.
+#[derive(Default)]
+struct TrieResults(Option<LookupResults>);
+
+impl Clone for TrieResults {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+/// Maximum number of recently used keys retained by one writable trie.
+const MAX_LOOKUP_RESULTS: usize = 2048;
+
 impl<T: MarfTrieId> TrieStorageConnection<'_, T> {
+    /// Never reuse results across forks, sealed tries, or persisted snapshots.
+    fn writable_results(&mut self, block: &T) -> Option<&mut Option<LookupResults>> {
+        if self.data.readonly {
+            return None;
+        }
+        let (active, UncommittedState::RW(trie)) = self.data.uncommitted_writes.as_mut()? else {
+            return None;
+        };
+        (active == block).then_some(&mut trie.results.0)
+    }
+
+    /// The outer option distinguishes a cold lookup from a known missing key.
+    pub(crate) fn cached_result(
+        &mut self,
+        block: &T,
+        path: &TrieHash,
+    ) -> Option<Option<MARFValue>> {
+        self.writable_results(block)?.as_mut()?.get(path).cloned()
+    }
+
+    /// Only admit successful reads after restoring the storage context.
+    pub(crate) fn cache_result(&mut self, block: &T, path: TrieHash, value: Option<MARFValue>) {
+        if let Some(slot) = self.writable_results(block) {
+            slot.get_or_insert_with(|| LruCache::new(MAX_LOOKUP_RESULTS))
+                .insert(path, value);
+        }
+    }
+
     pub fn readonly(&self) -> bool {
         self.data.readonly
     }
