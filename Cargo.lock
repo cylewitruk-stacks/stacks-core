@@ -3756,7 +3756,9 @@ dependencies = [
 name = "stacks-marf"
 version = "4.1.0"
 dependencies = [
+ "criterion",
  "nix",
+ "rapidhash",
  "rstest",
  "rstest_reuse",
  "rusqlite",

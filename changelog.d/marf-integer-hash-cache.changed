@@ -1,0 +1,1 @@
+Use a faster hasher for database-assigned integer block IDs while keeping block hash keys on the standard hasher.

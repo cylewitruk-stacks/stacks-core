@@ -10,6 +10,7 @@ name = "stacks_marf"
 path = "src/lib.rs"
 
 [dependencies]
+rapidhash.workspace = true
 rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_derive = { workspace = true }
@@ -27,6 +28,7 @@ sha2 = { workspace = true, features = ["asm"] }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+criterion.workspace = true
 rstest = { workspace = true }
 rstest_reuse = { workspace = true }
 stacks-common = { path = "../stacks-common", features = ["default", "testing"] }
@@ -39,3 +41,7 @@ default = []
 testing = ["stacks-common/testing"]
 # Log the duration of every SQLite statement.
 profile-sqlite = ["stacks-common/profile-sqlite"]
+
+[[bench]]
+name = "block_hash_cache"
+harness = false

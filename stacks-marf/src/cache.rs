@@ -17,13 +17,15 @@
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
+use rapidhash::RapidHashMap;
+
 use crate::MarfTrieId;
 
 /// Cache MARF block hash/block ID lookups.
 pub struct BlockHashCache<T: MarfTrieId> {
     /// Mapping between trie blob IDs (i.e. rowids) and the MarfTrieId of the trie.  Contents are
     /// never evicted, since the size of this map grows only at the rate of new Stacks blocks.
-    block_hash_cache: HashMap<u32, T>,
+    block_hash_cache: RapidHashMap<u32, T>,
 
     /// Mapping between trie blob hashes and their IDs
     block_id_cache: HashMap<T, u32>,
@@ -32,7 +34,7 @@ pub struct BlockHashCache<T: MarfTrieId> {
 impl<T: MarfTrieId> BlockHashCache<T> {
     pub fn new() -> BlockHashCache<T> {
         BlockHashCache {
-            block_hash_cache: HashMap::new(),
+            block_hash_cache: RapidHashMap::default(),
             block_id_cache: HashMap::new(),
         }
     }

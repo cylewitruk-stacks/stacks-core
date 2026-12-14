@@ -29,6 +29,7 @@ use crate::storage::*;
 use crate::trie::*;
 use crate::{MARFValue, MarfTrieId, TrieLeaf, TrieMerkleProof};
 
+mod cache;
 pub mod file;
 pub mod marf;
 pub mod marf_perfs;
