@@ -660,79 +660,59 @@ impl<T: MarfTrieId> TrieRAM<T> {
         Ok(())
     }
 
-    /// Recursively calculate all node hashes in this `TrieRAM`.  The top-most call to this method
-    /// should pass `0` for `node_ptr`, since this is the pointer to the root node.  Returns the
-    /// node hash for the `TrieNode` at `node_ptr`.
-    /// If the given `storage_tx`'s hash calculation mode is set to
-    /// `TrieHashCalculationMode::Deferred`, then this method will also store each non-leaf node's
-    /// hash.
+    /// Hash children before their parent without cloning or removing trie nodes.
+    /// Deferred mode stores computed branch hashes; eager verification preserves them.
     fn calculate_node_hashes(
         &mut self,
         storage_tx: &mut TrieStorageTransaction<T>,
-        node_ptr: u32, // in-memory index is always a u32
+        node_ptr: u32,
     ) -> Result<TrieHash, Error> {
-        let (node, node_hash) = self.get_nodetype(node_ptr)?.to_owned();
+        let (node, node_hash) = self.get_nodetype(node_ptr)?;
         if node.is_leaf() {
-            // base case: we already have the hash of the leaf, so return it.
-            Ok(node_hash)
-        } else {
-            // inductive case: calculate children hashes, hash them, and return that hash.
-            let mut hasher = TrieHasher::new();
-            let empty_node_hash = TrieHash::EMPTY;
+            return Ok(*node_hash);
+        }
+        match node.max_ptrs() {
+            4 => self.calculate_branch_hashes::<4>(storage_tx, node_ptr),
+            16 => self.calculate_branch_hashes::<16>(storage_tx, node_ptr),
+            48 => self.calculate_branch_hashes::<48>(storage_tx, node_ptr),
+            256 => self.calculate_branch_hashes::<256>(storage_tx, node_ptr),
+            _ => unreachable!("Invalid branch capacity"),
+        }
+    }
 
-            node.write_consensus_bytes(storage_tx, &mut hasher)
-                .expect("IO Failure pushing to hasher.");
-
-            // calculate the hashes of this node's children, and store them if they're in the
-            // same trie.
-            for ptr in node.ptrs().iter() {
-                if ptr.is_empty() {
-                    // hash of empty string
-                    hasher.write_all(empty_node_hash.as_bytes())?;
-                } else if !is_backptr(ptr.id()) {
-                    let child_idx = ptr.try_ptr_into_u32()?;
-                    // hash is the hash of this node's children
-                    let node_hash = self.calculate_node_hashes(storage_tx, child_idx)?;
-
-                    trace!(
-                        "calculate_node_hashes({:?}): at chr {} ptr {}: {:?} {:?}",
-                        &self.block_header,
-                        ptr.chr(),
-                        ptr.ptr(),
-                        &node_hash,
-                        node
-                    );
-                    hasher.write_all(node_hash.as_bytes())?;
-
-                    if TrieHashCalculationMode::Deferred == storage_tx.deref().hash_calculation_mode
-                        && ptr.id() != TrieNodeID::Leaf as u8
-                    {
-                        // need to store this hash too, since we deferred calculation
-                        self.write_node_hash(child_idx, node_hash)?;
-                    }
-                } else {
-                    // hash is that of the block that contains this node
-                    let block_hash = storage_tx.get_block_hash_caching(ptr.back_block())?;
-                    trace!(
-                        "calculate_node_hashes({:?}): at chr {} bkptr {}: {:?} {:?}",
-                        &self.block_header,
-                        ptr.chr(),
-                        ptr.ptr(),
-                        &block_hash,
-                        node
-                    );
-                    hasher.write_all(block_hash.as_bytes())?;
+    /// Snapshot only the child pointers before recursing, sized to this branch's fanout.
+    #[inline(never)]
+    fn calculate_branch_hashes<const N: usize>(
+        &mut self,
+        storage_tx: &mut TrieStorageTransaction<T>,
+        node_ptr: u32,
+    ) -> Result<TrieHash, Error> {
+        // Release the node borrow before recursion without redispatching for every child.
+        let node = &self.get_nodetype(node_ptr)?.0;
+        let ptrs: [TriePtr; N] = node
+            .ptrs()
+            .try_into()
+            .expect("branch capacity matches the selected hash traversal");
+        let mut hasher = TrieHasher::new();
+        node.write_consensus_bytes(storage_tx, &mut hasher)?;
+        for ptr in ptrs {
+            if ptr.is_empty() {
+                hasher.update(TrieHash::EMPTY);
+            } else if is_backptr(ptr.id()) {
+                let hash = storage_tx.get_block_hash_caching(ptr.back_block())?;
+                hasher.update(hash.as_bytes());
+            } else {
+                let child_idx = ptr.try_ptr_into_u32()?;
+                let hash = self.calculate_node_hashes(storage_tx, child_idx)?;
+                hasher.update(hash);
+                if storage_tx.hash_calculation_mode == TrieHashCalculationMode::Deferred
+                    && ptr.id() != TrieNodeID::Leaf as u8
+                {
+                    self.write_node_hash(child_idx, hash)?;
                 }
             }
-
-            let node_hash = {
-                let mut buf = [0u8; 32];
-                buf.copy_from_slice(hasher.finalize().as_slice());
-                TrieHash(buf)
-            };
-
-            Ok(node_hash)
         }
+        Ok(TrieHash(hasher.finalize().into()))
     }
 
     /// Walk through the buffered TrieNodes and dump them to f.
@@ -3456,5 +3436,148 @@ impl<T: MarfTrieId> TrieStorageConnection<'_, T> {
     #[cfg(test)]
     pub fn transient_data_mut(&mut self) -> &mut TrieStorageTransientData<T> {
         self.data
+    }
+}
+
+#[cfg(test)]
+mod sealing_hash_tests {
+    use std::thread;
+
+    use stacks_common::types::chainstate::BlockHeaderHash;
+
+    use super::*;
+    use crate::node::{TrieNode16, TrieNode256, TrieNode4, TrieNode48};
+    use crate::TrieLeaf;
+
+    /// Maximum key depth keeps fanout-sized scratch within a normal worker stack.
+    #[test]
+    fn node256_hashing_fits_two_megabyte_stack_at_maximum_depth() {
+        thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let mut storage = TrieFileStorage::<BlockHeaderHash>::new_memory(MARFOpenOpts {
+                    hash_calculation_mode: TrieHashCalculationMode::Deferred,
+                    ..MARFOpenOpts::default()
+                })
+                .unwrap();
+                let mut ram = TrieRAM::new(
+                    &BlockHeaderHash([0x11; 32]),
+                    33,
+                    &BlockHeaderHash::sentinel(),
+                );
+                let leaf = TrieNodeType::Leaf(TrieLeaf::new(&[], &[0x12; 40]));
+                let mut bytes = Vec::new();
+                leaf.write_consensus_bytes(&mut storage, &mut bytes)
+                    .unwrap();
+                let mut expected = TrieHash(TrieHasher::digest(&bytes).into());
+                for index in 0..=32 {
+                    ram.write_nodetype(index, &leaf, expected).unwrap();
+                }
+                for index in (0..32).rev() {
+                    let mut node = TrieNodeType::Node256(Box::new(TrieNode256::new(&[])));
+                    let child_id = if index == 31 {
+                        TrieNodeID::Leaf
+                    } else {
+                        TrieNodeID::Node256
+                    };
+                    assert!(node.insert(&TriePtr::new(child_id as u8, 0, (index + 1) as u64)));
+                    bytes.clear();
+                    node.write_consensus_bytes(&mut storage, &mut bytes)
+                        .unwrap();
+                    for ptr in node.ptrs() {
+                        let hash = if ptr.is_empty() {
+                            TrieHash::EMPTY
+                        } else {
+                            expected
+                        };
+                        bytes.extend_from_slice(hash.as_bytes());
+                    }
+                    expected = TrieHash(TrieHasher::digest(&bytes).into());
+                    ram.write_nodetype(index, &node, TrieHash::EMPTY).unwrap();
+                }
+                let mut tx = storage.transaction().unwrap();
+                assert_eq!(ram.calculate_node_hashes(&mut tx, 0).unwrap(), expected);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// Mixed fanouts retain consensus hashes and mode-specific intermediate hash writes.
+    #[test]
+    fn recursive_branch_hashes_match_consensus_encoding() {
+        for path in [Vec::new(), vec![0x34; 32]] {
+            for mode in [
+                TrieHashCalculationMode::Deferred,
+                TrieHashCalculationMode::All,
+            ] {
+                let mut storage = TrieFileStorage::<BlockHeaderHash>::new_memory(MARFOpenOpts {
+                    hash_calculation_mode: mode,
+                    ..MARFOpenOpts::default()
+                })
+                .unwrap();
+                storage
+                    .cache
+                    .store_block_hash(7, BlockHeaderHash([0xa5; 32]));
+                let mut nodes = [
+                    TrieNodeType::Node256(Box::new(TrieNode256::new(&path))),
+                    TrieNodeType::Node48(Box::new(TrieNode48::new(&path))),
+                    TrieNodeType::Node16(TrieNode16::new(&path)),
+                    TrieNodeType::Node4(TrieNode4::new(&path)),
+                    TrieNodeType::Leaf(TrieLeaf::new(&[], &[0x12; 40])),
+                ];
+                for index in 0..4 {
+                    let child = TriePtr::new(nodes[index + 1].id(), 0, (index + 1) as u64);
+                    assert!(nodes[index].insert(&child));
+                    for chr in (1..nodes[index].max_ptrs()).step_by(2) {
+                        let back = TriePtr::new_backptr(TrieNodeID::Node4 as u8, chr as u8, 123, 7);
+                        assert!(nodes[index].insert(&back));
+                    }
+                }
+                // Use the original consensus encoder and independently assembled child hashes.
+                let mut expected = [TrieHash::EMPTY; 5];
+                for index in (0..nodes.len()).rev() {
+                    let mut bytes = Vec::new();
+                    nodes[index]
+                        .write_consensus_bytes(&mut storage, &mut bytes)
+                        .unwrap();
+                    for ptr in nodes[index].ptrs() {
+                        let hash = if ptr.is_empty() {
+                            TrieHash::EMPTY
+                        } else if is_backptr(ptr.id()) {
+                            TrieHash([0xa5; 32])
+                        } else {
+                            expected[index + 1]
+                        };
+                        bytes.extend_from_slice(hash.as_bytes());
+                    }
+                    expected[index] = TrieHash(TrieHasher::digest(&bytes).into());
+                }
+                let mut ram = TrieRAM::new(
+                    &BlockHeaderHash([0x11; 32]),
+                    5,
+                    &BlockHeaderHash::sentinel(),
+                );
+                for (index, node) in nodes.iter().enumerate() {
+                    let hash = if node.is_leaf() {
+                        expected[index]
+                    } else {
+                        TrieHash::EMPTY
+                    };
+                    ram.write_nodetype(index as u32, node, hash).unwrap();
+                }
+                let mut tx = storage.transaction().unwrap();
+                assert_eq!(ram.calculate_node_hashes(&mut tx, 0).unwrap(), expected[0]);
+                for (index, hash) in expected.iter().enumerate().take(4).skip(1) {
+                    let stored = if mode == TrieHashCalculationMode::Deferred {
+                        *hash
+                    } else {
+                        TrieHash::EMPTY
+                    };
+                    assert_eq!(ram.get_nodetype(index as u32).unwrap().1, stored);
+                }
+                assert_eq!(ram.get_nodetype(4).unwrap().1, expected[4]);
+            }
+        }
     }
 }

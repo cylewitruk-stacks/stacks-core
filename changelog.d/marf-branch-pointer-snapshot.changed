@@ -1,0 +1,1 @@
+Use fanout-sized pointer snapshots instead of cloning whole MARF nodes during recursive hashing.
