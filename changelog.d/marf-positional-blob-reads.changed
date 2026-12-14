@@ -1,0 +1,1 @@
+Use positional reads to avoid changing the external trie blob file cursor during node decoding.

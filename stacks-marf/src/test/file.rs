@@ -14,13 +14,16 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+use std::io::{Seek, SeekFrom};
 use std::{assert_matches, fs};
 
 use rusqlite::{Connection, OpenFlags};
 use stacks_common::util::db::{self, sqlite_open};
 
 use super::*;
+use crate::bits::write_nodetype_bytes;
 use crate::file::*;
+use crate::node::{TrieNode4, TrieNodeID, TrieNodeType, TriePtr};
 use crate::*;
 
 fn db_path(test_name: &str) -> String {
@@ -312,4 +315,35 @@ fn test_bulk_read_blob_headers_sorted_empty_returns_empty() {
         let headers = conn.bulk_read_blob_headers_sorted(empty).unwrap();
         assert!(headers.is_empty());
     });
+}
+
+/// Hash and node reads, including failures, leave the append cursor alone.
+#[test]
+fn positional_node_reads_preserve_cursor() {
+    let db = Connection::open_in_memory().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("positional.sqlite");
+    for name in [":memory:", path.to_str().unwrap()] {
+        let mut blobs = TrieFile::from_db_path(name, false).unwrap();
+        blobs.cache_trie_offset(1, 3);
+        let node = TrieNodeType::Node4(TrieNode4::new(&[1, 2]));
+        let hash = TrieHash([7; 32]);
+        let ptr = TriePtr::new(TrieNodeID::Node4 as u8, 0, 5);
+        blobs.seek(SeekFrom::Start(8)).unwrap();
+        write_nodetype_bytes(&mut blobs, &node, &hash).unwrap();
+        let end = blobs.stream_position().unwrap();
+        let sentinel = blobs.seek(SeekFrom::Start(2)).unwrap();
+        assert_eq!(blobs.get_node_hash_bytes(&db, 1, &ptr).unwrap(), hash);
+        assert_eq!(blobs.stream_position().unwrap(), sentinel);
+        assert_eq!(blobs.read_node_type_nohash(&db, 1, &ptr).unwrap(), node);
+        assert_eq!(blobs.stream_position().unwrap(), sentinel);
+        assert_eq!(blobs.read_node_type(&db, 1, &ptr).unwrap(), (node, hash));
+        assert_eq!(blobs.stream_position().unwrap(), sentinel);
+        let truncated = TriePtr::new(TrieNodeID::Node4 as u8, 0, end - 4);
+        assert_matches!(
+            blobs.get_node_hash_bytes(&db, 1, &truncated),
+            Err(Error::CorruptionError(_))
+        );
+        assert_eq!(blobs.stream_position().unwrap(), sentinel);
+    }
 }

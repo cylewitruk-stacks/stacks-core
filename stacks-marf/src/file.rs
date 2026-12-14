@@ -490,6 +490,58 @@ impl TrieFile {
     }
 }
 
+/// A private decode cursor. Seeking within a node changes only its logical offset.
+struct BlobReader<'a> {
+    /// Backing store shared with the writer.
+    file: &'a TrieFile,
+    /// Absolute position in the blob file.
+    position: u64,
+}
+
+impl Read for BlobReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = match self.file {
+            TrieFile::Disk(disk) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::FileExt;
+                    disk.fd.read_at(buf, self.position)?
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::FileExt;
+                    disk.fd.seek_read(buf, self.position)?
+                }
+            }
+            TrieFile::RAM(ram) => {
+                let mut reader = Cursor::new(ram.fd.get_ref());
+                reader.set_position(self.position);
+                reader.read(buf)?
+            }
+        };
+        self.position += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for BlobReader<'_> {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        let position = match from {
+            SeekFrom::Start(pos) => Some(pos),
+            SeekFrom::Current(delta) => self.position.checked_add_signed(delta),
+            SeekFrom::End(delta) => {
+                let len = match self.file {
+                    TrieFile::Disk(disk) => disk.fd.metadata()?.len(),
+                    TrieFile::RAM(ram) => ram.fd.get_ref().len() as u64,
+                };
+                len.checked_add_signed(delta)
+            }
+        };
+        self.position = position.ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(self.position)
+    }
+}
+
 /// NodeHashReader for TrieFile
 pub struct TrieFileNodeHashReader<'a> {
     db: &'a Connection,
@@ -509,10 +561,8 @@ impl<'a> TrieFileNodeHashReader<'a> {
 
 impl NodeHashReader for TrieFileNodeHashReader<'_> {
     fn read_node_hash_bytes<W: Write>(&mut self, ptr: &TriePtr, w: &mut W) -> Result<(), Error> {
-        let trie_offset = self.file.get_trie_offset(self.db, self.block_id)?;
-        self.file.seek(SeekFrom::Start(trie_offset + ptr.ptr()))?;
-        let hash_buff = read_hash_bytes(self.file)?;
-        w.write_all(&hash_buff).map_err(|e| e.into())
+        let hash = self.file.get_node_hash_bytes(self.db, self.block_id, ptr)?;
+        w.write_all(hash.as_bytes()).map_err(Error::IOError)
     }
 }
 
@@ -546,6 +596,33 @@ impl TrieFile {
         }
     }
 
+    /// Decode one record with a private cursor, preserving the append position on errors too.
+    fn with_reader_at<R>(
+        &self,
+        base: u64,
+        ptr: &TriePtr,
+        decode: impl FnOnce(&mut BlobReader<'_>) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        let position = base.checked_add(ptr.ptr()).ok_or(Error::OverflowError)?;
+        let mut reader = BlobReader {
+            file: self,
+            position,
+        };
+        // Windows seek_read moves the underlying cursor. Restore it once per record,
+        // even if decoding needed multiple reads or failed partway through.
+        #[cfg(windows)]
+        if let TrieFile::Disk(disk) = self {
+            let mut handle = &disk.fd;
+            let original = handle.stream_position()?;
+            let result = decode(&mut reader);
+            let restored = handle.seek(SeekFrom::Start(original));
+            let value = result?;
+            restored?;
+            return Ok(value);
+        }
+        decode(&mut reader)
+    }
+
     /// Obtain a TrieHash for a node, given its block ID and pointer
     pub fn get_node_hash_bytes(
         &mut self,
@@ -554,9 +631,7 @@ impl TrieFile {
         ptr: &TriePtr,
     ) -> Result<TrieHash, Error> {
         let offset = self.get_trie_offset(db, block_id)?;
-        self.seek(SeekFrom::Start(offset + ptr.ptr()))?;
-        let hash_buff = read_hash_bytes(self)?;
-        Ok(TrieHash(hash_buff))
+        self.with_reader_at(offset, ptr, |reader| read_hash_bytes(reader).map(TrieHash))
     }
 
     /// Obtain a TrieNodeType and its associated TrieHash for a node, given its block ID and
@@ -568,8 +643,9 @@ impl TrieFile {
         ptr: &TriePtr,
     ) -> Result<(TrieNodeType, TrieHash), Error> {
         let offset = self.get_trie_offset(db, block_id)?;
-        self.seek(SeekFrom::Start(offset + ptr.ptr()))?;
-        read_nodetype_at_head(self, ptr.id())
+        self.with_reader_at(offset, ptr, |reader| {
+            read_nodetype_at_head(reader, ptr.id())
+        })
     }
 
     /// Obtain a TrieNodeType, given its block ID and pointer
@@ -580,8 +656,9 @@ impl TrieFile {
         ptr: &TriePtr,
     ) -> Result<TrieNodeType, Error> {
         let offset = self.get_trie_offset(db, block_id)?;
-        self.seek(SeekFrom::Start(offset + ptr.ptr()))?;
-        read_nodetype_at_head_nohash(self, ptr.id())
+        self.with_reader_at(offset, ptr, |reader| {
+            read_nodetype_at_head_nohash(reader, ptr.id())
+        })
     }
 
     /// Obtain a TrieHash for a node, given the node's block's hash (used only in testing)
@@ -593,9 +670,7 @@ impl TrieFile {
         ptr: &TriePtr,
     ) -> Result<TrieHash, Error> {
         let (offset, _length) = trie_sql::get_external_trie_offset_length_by_bhh(db, bhh)?;
-        self.seek(SeekFrom::Start(offset + ptr.ptr()))?;
-        let hash_buff = read_hash_bytes(self)?;
-        Ok(TrieHash(hash_buff))
+        self.with_reader_at(offset, ptr, |reader| read_hash_bytes(reader).map(TrieHash))
     }
 
     /// Get all (root hash, trie hash) pairs for this TrieFile
