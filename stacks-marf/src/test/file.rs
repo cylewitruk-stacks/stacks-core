@@ -16,7 +16,7 @@
 
 use std::{assert_matches, fs};
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags};
 use stacks_common::util::db::{self, sqlite_open};
 
 use super::*;
@@ -312,4 +312,225 @@ fn test_bulk_read_blob_headers_sorted_empty_returns_empty() {
         let headers = conn.bulk_read_blob_headers_sorted(empty).unwrap();
         assert!(headers.is_empty());
     });
+}
+
+/// Leave gaps between IDs to catch lookups that return a neighboring row.
+fn block_hash_lookup_fixture() -> Connection {
+    let mut db = Connection::open_in_memory().unwrap();
+    trie_sql::create_tables_if_needed(&mut db).unwrap();
+
+    for id in [1u32, 7, 1000] {
+        let hash = StacksBlockId([id as u8; 32]);
+        db.execute(
+            "INSERT INTO marf_data VALUES (?1, ?2, zeroblob(0), 0)",
+            params![id, hash],
+        )
+        .unwrap();
+    }
+
+    db
+}
+
+/// The indexed and legacy paths agree on sparse identifiers and missing rows.
+#[test]
+fn block_hash_lookup_legacy_and_covering_index() {
+    let db = block_hash_lookup_fixture();
+
+    for indexed in [false, true] {
+        if indexed {
+            trie_sql::ensure_block_hash_lookup_index(&db).unwrap();
+        }
+
+        for id in [1u32, 7, 1000] {
+            assert_eq!(
+                trie_sql::get_block_hash::<StacksBlockId>(&db, id).unwrap(),
+                StacksBlockId([id as u8; 32])
+            );
+        }
+
+        for id in [0u32, 2, 8, 999, 1001, u32::MAX] {
+            assert_matches!(
+                trie_sql::get_block_hash::<StacksBlockId>(&db, id),
+                Err(Error::NotFoundError)
+            );
+        }
+    }
+
+    let plan = trie_sql::block_hash_lookup_plan(&db, 7).unwrap();
+    assert!(
+        plan.contains("COVERING INDEX block_id_hash_marf_data"),
+        "{plan}"
+    );
+
+    // Installing the same index a second time must be harmless.
+    trie_sql::ensure_block_hash_lookup_index(&db).unwrap();
+}
+
+/// Check the index independently of the query planner's choice.
+fn has_lookup_index(db: &Connection) -> bool {
+    let sql = "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='block_id_hash_marf_data')";
+    db.query_row(sql, [], |row| row.get(0)).unwrap()
+}
+
+/// Cap the database at its current size so the index cannot allocate a page.
+fn limit_to_current_pages(db: &Connection) -> i64 {
+    let pages: i64 = db
+        .pragma_query_value(None, "page_count", |row| row.get(0))
+        .unwrap();
+    db.pragma_update(None, "max_page_count", pages).unwrap();
+    pages
+}
+
+/// An in-memory database can retry as soon as the page limit increases.
+#[test]
+fn block_hash_lookup_disk_full_falls_back() {
+    let db = block_hash_lookup_fixture();
+    let pages = limit_to_current_pages(&db);
+
+    trie_sql::ensure_block_hash_lookup_index(&db).unwrap();
+    assert!(!has_lookup_index(&db));
+    assert_eq!(
+        trie_sql::get_block_hash::<StacksBlockId>(&db, 7).unwrap(),
+        StacksBlockId([7; 32])
+    );
+
+    db.pragma_update(None, "max_page_count", pages + 16)
+        .unwrap();
+    trie_sql::ensure_block_hash_lookup_index(&db).unwrap();
+    assert!(has_lookup_index(&db));
+}
+
+/// Surface disk-full errors that can roll back the caller's transaction.
+#[test]
+fn block_hash_lookup_does_not_hide_transaction_failure() {
+    let mut db = block_hash_lookup_fixture();
+    limit_to_current_pages(&db);
+
+    let tx = db.transaction().unwrap();
+    assert_matches!(
+        trie_sql::ensure_block_hash_lookup_index(&tx),
+        Err(Error::SQLError(e)) if db::is_disk_full(&e)
+    );
+}
+
+/// After a disk-full error, defer retries only for the affected database file.
+#[test]
+fn block_hash_lookup_skips_rebuild_after_disk_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("headers.sqlite");
+    let mut db = Connection::open(&path).unwrap();
+    trie_sql::create_tables_if_needed(&mut db).unwrap();
+
+    let pages = limit_to_current_pages(&db);
+    trie_sql::ensure_block_hash_lookup_index(&db).unwrap();
+    drop(db);
+
+    // Allow the index to fit so a mistaken retry would be visible.
+    let db = Connection::open(&path).unwrap();
+    db.pragma_update(None, "max_page_count", pages + 16)
+        .unwrap();
+    trie_sql::ensure_block_hash_lookup_index(&db).unwrap();
+    assert!(!has_lookup_index(&db));
+
+    let mut other = Connection::open(dir.path().join("other.sqlite")).unwrap();
+    trie_sql::create_tables_if_needed(&mut other).unwrap();
+    trie_sql::ensure_block_hash_lookup_index(&other).unwrap();
+    assert!(has_lookup_index(&other));
+}
+
+/// Missing tables are database errors even when the index itself is optional.
+#[test]
+fn block_hash_lookup_propagates_schema_errors() {
+    let db = Connection::open_in_memory().unwrap();
+
+    assert_matches!(
+        trie_sql::ensure_block_hash_lookup_index(&db),
+        Err(Error::SQLError(_))
+    );
+}
+
+/// Updates, deletes, insertions and rollback have identical index visibility.
+#[test]
+fn block_hash_lookup_transaction_visibility() {
+    let mut db = block_hash_lookup_fixture();
+    trie_sql::ensure_block_hash_lookup_index(&db).unwrap();
+
+    {
+        let tx = db.transaction().unwrap();
+        tx.execute(
+            "UPDATE marf_data SET block_hash=?1 WHERE block_id=7",
+            [StacksBlockId([9; 32])],
+        )
+        .unwrap();
+        tx.execute("DELETE FROM marf_data WHERE block_id=1", [])
+            .unwrap();
+        tx.execute(
+            "INSERT INTO marf_data VALUES (8, ?1, zeroblob(0), 1)",
+            [StacksBlockId([8; 32])],
+        )
+        .unwrap();
+
+        assert_eq!(
+            trie_sql::get_block_hash::<StacksBlockId>(&tx, 7).unwrap(),
+            StacksBlockId([9; 32])
+        );
+        assert_matches!(
+            trie_sql::get_block_hash::<StacksBlockId>(&tx, 1),
+            Err(Error::NotFoundError)
+        );
+        assert_eq!(
+            trie_sql::get_block_hash::<StacksBlockId>(&tx, 8).unwrap(),
+            StacksBlockId([8; 32])
+        );
+
+        tx.rollback().unwrap();
+    }
+
+    // After rollback, the index must reflect all three original lookup results.
+    assert_eq!(
+        trie_sql::get_block_hash::<StacksBlockId>(&db, 7).unwrap(),
+        StacksBlockId([7; 32])
+    );
+    assert_eq!(
+        trie_sql::get_block_hash::<StacksBlockId>(&db, 1).unwrap(),
+        StacksBlockId([1; 32])
+    );
+    assert_matches!(
+        trie_sql::get_block_hash::<StacksBlockId>(&db, 8),
+        Err(Error::NotFoundError)
+    );
+}
+
+/// Installing the index leaves the schema version and read-only access intact.
+#[test]
+fn block_hash_lookup_migration_and_readonly() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("index.sqlite");
+    let mut db = Connection::open(&path).unwrap();
+    trie_sql::create_tables_if_needed(&mut db).unwrap();
+
+    assert_eq!(
+        trie_sql::migrate_tables_if_needed::<StacksBlockId>(&mut db).unwrap(),
+        1
+    );
+
+    trie_sql::ensure_block_hash_lookup_index(&db).unwrap();
+    assert_eq!(
+        trie_sql::migrate_tables_if_needed::<StacksBlockId>(&mut db).unwrap(),
+        trie_sql::SQL_MARF_SCHEMA_VERSION
+    );
+
+    db.execute(
+        "INSERT INTO marf_data (block_id,block_hash,data,unconfirmed) VALUES (7,?1,zeroblob(0),0)",
+        [StacksBlockId([7; 32])],
+    )
+    .unwrap();
+    drop(db);
+
+    let mut ro = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    trie_sql::ensure_no_migration_necessary::<StacksBlockId>(&mut ro).unwrap();
+    assert_eq!(
+        trie_sql::get_block_hash::<StacksBlockId>(&ro, 7).unwrap(),
+        StacksBlockId([7; 32])
+    );
 }

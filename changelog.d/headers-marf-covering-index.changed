@@ -1,0 +1,1 @@
+Build a covering SQLite index on writable headers MARF open to reduce block-hash lookup I/O. The first build needs additional database and temporary space. If SQLite reports a full disk, the node falls back to rowid lookups and retries after restart.

@@ -14,13 +14,15 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+use std::collections::HashSet;
 use std::io::Write;
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use rusqlite::blob::Blob;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use stacks_common::types::chainstate::{TrieHash, TRIEHASH_ENCODED_SIZE};
 use stacks_common::types::sqlite::NO_PARAMS;
-use stacks_common::util::db::{table_exists, tx_begin_immediate};
+use stacks_common::util::db::{is_disk_full, table_exists, tx_begin_immediate};
 
 #[cfg(test)]
 use crate::bits::read_hash_bytes;
@@ -629,9 +631,69 @@ pub fn get_latest_confirmed_block_hash<T: MarfTrieId>(conn: &Connection) -> Resu
     .map_err(|e| e.into())
 }
 
+/// SQLite maintains this optional index as the headers database changes.
+const SQL_BLOCK_HASH_LOOKUP_INDEX: &str =
+    "CREATE INDEX IF NOT EXISTS block_id_hash_marf_data ON marf_data(block_id, block_hash)";
+
+/// Using the same bound twice lets SQLite choose the covering index for a single ID.
+/// Older databases can still use the rowid when opened read-only.
+const SQL_GET_BLOCK_HASH: &str =
+    "SELECT block_hash FROM marf_data WHERE block_id BETWEEN ?1 AND ?1";
+
+/// Explain the same statement used by block hash lookups.
+#[cfg(test)]
+pub fn block_hash_lookup_plan(conn: &Connection, local_id: u32) -> rusqlite::Result<String> {
+    conn.query_row(
+        &format!("EXPLAIN QUERY PLAN {SQL_GET_BLOCK_HASH}"),
+        [local_id],
+        |row| row.get(3),
+    )
+}
+
+/// Install the optional lookup index for a writable headers database, without changing trie data.
+pub fn ensure_block_hash_lookup_index(conn: &Connection) -> Result<(), Error> {
+    // Track paths while their index builds run. Keep a path after SQLITE_FULL
+    // so mining and RPC reopens skip the failed build until restart.
+    static DEFERRED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+    let deferred = || DEFERRED.lock().unwrap_or_else(PoisonError::into_inner);
+    let path = conn.path().filter(|path| !path.is_empty());
+
+    // SQLITE_FULL can roll back a caller's entire transaction. Never mask that error.
+    if !conn.is_autocommit() {
+        return conn
+            .execute_batch(SQL_BLOCK_HASH_LOOKUP_INDEX)
+            .map_err(Error::from);
+    }
+
+    // Claim the path without holding the mutex during the index build.
+    if let Some(path) = path {
+        if !deferred().insert(path.to_owned()) {
+            return Ok(());
+        }
+    }
+
+    let result = conn.execute_batch(SQL_BLOCK_HASH_LOOKUP_INDEX);
+
+    if let Err(error) = &result {
+        if is_disk_full(error) && conn.is_autocommit() {
+            warn!("Insufficient disk space for the optional headers MARF index. Using rowid lookups.";
+                  "error" => %error);
+            return Ok(());
+        }
+    }
+
+    // Only a disk-full failure should suppress future attempts.
+    if let Some(path) = path {
+        deferred().remove(path);
+    }
+
+    result.map_err(Error::from)
+}
+
+/// Look up the block hash for a local trie identifier.
 pub fn get_block_hash<T: MarfTrieId>(conn: &Connection, local_id: u32) -> Result<T, Error> {
     let result = conn
-        .prepare_cached("SELECT block_hash FROM marf_data WHERE block_id = ?")?
+        .prepare_cached(SQL_GET_BLOCK_HASH)?
         .query_row(params![local_id], |row| row.get("block_hash"))
         .optional()?;
     result.ok_or_else(|| {

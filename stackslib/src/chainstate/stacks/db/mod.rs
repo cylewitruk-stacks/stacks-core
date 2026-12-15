@@ -1309,7 +1309,12 @@ impl StacksChainState {
         let mut open_opts = marf_opts.unwrap_or(MARFOpenOpts::default());
         open_opts.external_blobs = true;
         test_override_marf_compression(&mut open_opts);
+
+        // Install the index here so other MARFs avoid its storage cost.
         let marf = MARF::from_path(marf_path, open_opts).map_err(db_error::IndexError)?;
+        stacks_marf::trie_sql::ensure_block_hash_lookup_index(marf.sqlite_conn())
+            .map_err(db_error::IndexError)?;
+
         Ok(marf)
     }
 
@@ -3212,6 +3217,40 @@ pub mod test {
             chain_id: CHAIN_ID_MAINNET,
         };
         assert!(db.supports_epoch(StacksEpochId::latest()));
+    }
+
+    /// Opening the headers database installs the index. Ordinary MARF migration skips it.
+    #[test]
+    fn block_hash_lookup_headers_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("headers.sqlite");
+
+        // Exercise both the initial open and a reopen of the same file.
+        for _ in 0..2 {
+            let marf = StacksChainState::open_index(path.to_str().unwrap(), None).unwrap();
+            let count: i64 = marf
+                .sqlite_conn()
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE name='block_id_hash_marf_data'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+
+        let mut plain = rusqlite::Connection::open_in_memory().unwrap();
+        stacks_marf::trie_sql::create_tables_if_needed(&mut plain).unwrap();
+        stacks_marf::trie_sql::migrate_tables_if_needed::<StacksBlockId>(&mut plain).unwrap();
+
+        let count: i64 = plain
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name='block_id_hash_marf_data'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
     }
 
     #[test]
