@@ -19,13 +19,22 @@ use std::collections::HashMap;
 
 use crate::MarfTrieId;
 
+/// A block hash can be cached before its hash-to-ID mapping is needed.
+struct CachedBlockHash<T> {
+    /// Hash for this database's local block ID.
+    hash: T,
+    /// Whether the hash-to-ID map already contains this entry.
+    reverse_cached: bool,
+}
+
 /// Cache MARF block hash/block ID lookups.
 pub struct BlockHashCache<T: MarfTrieId> {
-    /// Mapping between trie blob IDs (i.e. rowids) and the MarfTrieId of the trie.  Contents are
-    /// never evicted, since the size of this map grows only at the rate of new Stacks blocks.
-    block_hash_cache: HashMap<u32, T>,
+    /// Map each local trie ID (SQLite rowid) to its block hash.
+    ///
+    /// Entries are never evicted.
+    block_hash_cache: HashMap<u32, CachedBlockHash<T>>,
 
-    /// Mapping between trie blob hashes and their IDs
+    /// Map block hashes back to local IDs as needed.
     block_id_cache: HashMap<T, u32>,
 }
 
@@ -37,38 +46,100 @@ impl<T: MarfTrieId> BlockHashCache<T> {
         }
     }
 
-    /// Get cached entry for a block hash, given its ID, or, if not
-    ///  found, use `lookup` to get the corresponding block hash and
-    ///  store it in the cache
+    /// Resolve a hash and populate both lookup directions after success.
     pub fn get_block_hash_caching<E, F: FnOnce(u32) -> Result<T, E>>(
         &mut self,
         id: u32,
         lookup: F,
     ) -> Result<&T, E> {
+        self.get_block_hash_caching_impl::<E, F, true>(id, lookup)
+    }
+
+    /// Resolve a hash without requiring or populating its reverse lookup.
+    pub fn get_block_hash_forward_only<E, F: FnOnce(u32) -> Result<T, E>>(
+        &mut self,
+        id: u32,
+        lookup: F,
+    ) -> Result<&T, E> {
+        self.get_block_hash_caching_impl::<E, F, false>(id, lookup)
+    }
+
+    /// Share lookup/error handling while keeping reverse work off forward-only hits.
+    fn get_block_hash_caching_impl<E, F, const CACHE_REVERSE: bool>(
+        &mut self,
+        id: u32,
+        lookup: F,
+    ) -> Result<&T, E>
+    where
+        F: FnOnce(u32) -> Result<T, E>,
+    {
         match self.block_hash_cache.entry(id) {
-            Entry::Occupied(occupied_entry) => Ok(occupied_entry.into_mut()),
+            Entry::Occupied(occupied_entry) => {
+                let entry = occupied_entry.into_mut();
+
+                // Sealing may already have cached the hash without its reverse mapping.
+                if CACHE_REVERSE && !entry.reverse_cached {
+                    self.block_id_cache.entry(entry.hash.clone()).or_insert(id);
+                    entry.reverse_cached = true;
+                }
+
+                Ok(&entry.hash)
+            }
+
             Entry::Vacant(vacant_entry) => {
-                let block_hash = lookup(id)?;
-                let block_hash_ref = vacant_entry.insert(block_hash.clone());
-                self.block_id_cache.insert(block_hash, id);
-                Ok(block_hash_ref)
+                let hash = lookup(id)?;
+
+                if CACHE_REVERSE {
+                    self.block_id_cache.insert(hash.clone(), id);
+                }
+
+                Ok(&vacant_entry
+                    .insert(CachedBlockHash {
+                        hash,
+                        reverse_cached: CACHE_REVERSE,
+                    })
+                    .hash)
             }
         }
     }
 
-    /// Cache a block hash, given its ID
+    /// Record both lookup directions, reusing a matching ID-to-hash entry.
+    /// Return false without changing either map if the ID has a different hash.
+    pub fn publish_block_hash(&mut self, block_id: u32, block_hash: T) -> bool {
+        match self.block_hash_cache.entry(block_id) {
+            Entry::Occupied(mut entry) => {
+                if entry.get().hash != block_hash {
+                    return false;
+                }
+
+                entry.get_mut().reverse_cached = true;
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(CachedBlockHash {
+                    hash: block_hash.clone(),
+                    reverse_cached: true,
+                });
+            }
+        }
+
+        self.block_id_cache.insert(block_hash, block_id);
+        true
+    }
+
+    /// Cache a new block ID and hash, rejecting a duplicate ID.
     pub fn store_block_hash(&mut self, block_id: u32, block_hash: T) {
         assert!(!self.block_hash_cache.contains_key(&block_id));
-        self.block_id_cache.insert(block_hash.clone(), block_id);
-        self.block_hash_cache.insert(block_id, block_hash);
+        assert!(self.publish_block_hash(block_id, block_hash));
     }
 
     /// Get an immutable reference to a block hash, given the ID
     pub fn ref_block_hash(&self, block_id: u32) -> Option<&T> {
-        self.block_hash_cache.get(&block_id)
+        self.block_hash_cache
+            .get(&block_id)
+            .map(|entry| &entry.hash)
     }
 
-    /// Get the block ID, given its hash
+    /// Return the cached ID for a block hash, if present.
     pub fn load_block_id(&self, block_hash: &T) -> Option<u32> {
         self.block_id_cache.get(block_hash).copied()
     }

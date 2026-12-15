@@ -53,6 +53,32 @@ pub trait NodeHashReader {
     fn read_node_hash_bytes<W: Write>(&mut self, ptr: &TriePtr, w: &mut W) -> Result<(), Error>;
 }
 
+/// Look up a block ID and cache the result only for confirmed blocks.
+fn get_block_id_caching_impl<T: MarfTrieId>(
+    unconfirmed: bool,
+    cache: &mut BlockHashCache<T>,
+    db: &Connection,
+    block_hash: &T,
+) -> Result<u32, Error> {
+    if unconfirmed {
+        // An unconfirmed row can change between lookups.
+        trie_sql::get_block_identifier(db, block_hash)
+    } else if let Some(id) = cache.load_block_id(block_hash) {
+        Ok(id)
+    } else {
+        let id = trie_sql::get_block_identifier(db, block_hash)?;
+
+        // A forward-only hit from sealing must agree with the database.
+        if !cache.publish_block_hash(id, block_hash.clone()) {
+            return Err(Error::CorruptionError(format!(
+                "Cached block hash disagrees with block ID {id}"
+            )));
+        }
+
+        Ok(id)
+    }
+}
+
 impl<T: MarfTrieId> BlockMap for TrieFileStorage<T> {
     type TrieId = T;
 
@@ -74,16 +100,7 @@ impl<T: MarfTrieId> BlockMap for TrieFileStorage<T> {
     }
 
     fn get_block_id_caching(&mut self, block_hash: &T) -> Result<u32, Error> {
-        // don't use the cache if we're unconfirmed
-        if self.data.unconfirmed {
-            self.get_block_id(block_hash)
-        } else if let Some(block_id) = self.cache.load_block_id(block_hash) {
-            Ok(block_id)
-        } else {
-            let block_id = self.get_block_id(block_hash)?;
-            self.cache.store_block_hash(block_id, block_hash.clone());
-            Ok(block_id)
-        }
+        get_block_id_caching_impl(self.data.unconfirmed, &mut self.cache, &self.db, block_hash)
     }
 }
 
@@ -108,16 +125,7 @@ impl<T: MarfTrieId> BlockMap for TrieStorageConnection<'_, T> {
     }
 
     fn get_block_id_caching(&mut self, block_hash: &T) -> Result<u32, Error> {
-        // don't use the cache if we're unconfirmed
-        if self.data.unconfirmed {
-            self.get_block_id(block_hash)
-        } else if let Some(block_id) = self.cache.load_block_id(block_hash) {
-            Ok(block_id)
-        } else {
-            let block_id = self.get_block_id(block_hash)?;
-            self.cache.store_block_hash(block_id, block_hash.clone());
-            Ok(block_id)
-        }
+        get_block_id_caching_impl(self.data.unconfirmed, self.cache, &self.db, block_hash)
     }
 }
 
@@ -154,7 +162,7 @@ impl<T: MarfTrieId> BlockMap for TrieSqlHashMapCursor<'_, T> {
 
     fn get_block_hash_caching(&mut self, id: u32) -> Result<&T, Error> {
         self.cache
-            .get_block_hash_caching(id, |id| trie_sql::get_block_hash(self.db, id))
+            .get_block_hash_forward_only(id, |id| trie_sql::get_block_hash(self.db, id))
     }
 
     fn is_block_hash_cached(&self, id: u32) -> bool {
@@ -166,16 +174,7 @@ impl<T: MarfTrieId> BlockMap for TrieSqlHashMapCursor<'_, T> {
     }
 
     fn get_block_id_caching(&mut self, block_hash: &T) -> Result<u32, Error> {
-        // don't use the cache if we're unconfirmed
-        if self.unconfirmed {
-            self.get_block_id(block_hash)
-        } else if let Some(block_id) = self.cache.load_block_id(block_hash) {
-            Ok(block_id)
-        } else {
-            let block_id = self.get_block_id(block_hash)?;
-            self.cache.store_block_hash(block_id, block_hash.clone());
-            Ok(block_id)
-        }
+        get_block_id_caching_impl(self.unconfirmed, self.cache, self.db, block_hash)
     }
 }
 
@@ -638,6 +637,15 @@ impl<T: MarfTrieId> TrieRAM<T> {
         }
     }
 
+    /// Compute the trie root before folding in MARF ancestor hashes.
+    #[cfg(test)]
+    pub fn test_trie_root_hash(
+        &mut self,
+        storage_tx: &mut TrieStorageTransaction<T>,
+    ) -> Result<TrieHash, Error> {
+        self.calculate_node_hashes(storage_tx, 0)
+    }
+
     #[cfg(test)]
     pub fn test_inner_seal(
         &mut self,
@@ -680,8 +688,7 @@ impl<T: MarfTrieId> TrieRAM<T> {
             let mut hasher = TrieHasher::new();
             let empty_node_hash = TrieHash::EMPTY;
 
-            node.write_consensus_bytes(storage_tx, &mut hasher)
-                .expect("IO Failure pushing to hasher.");
+            node.write_consensus_bytes(&mut storage_tx.hash_cursor(), &mut hasher)?;
 
             // calculate the hashes of this node's children, and store them if they're in the
             // same trie.
@@ -711,8 +718,10 @@ impl<T: MarfTrieId> TrieRAM<T> {
                         self.write_node_hash(child_idx, node_hash)?;
                     }
                 } else {
-                    // hash is that of the block that contains this node
-                    let block_hash = storage_tx.get_block_hash_caching(ptr.back_block())?;
+                    // A backpointer commits to the hash of the block that owns the child.
+                    let mut cursor = storage_tx.hash_cursor();
+                    let block_hash = cursor.get_block_hash_caching(ptr.back_block())?;
+
                     trace!(
                         "calculate_node_hashes({:?}): at chr {} bkptr {}: {:?} {:?}",
                         &self.block_header,
@@ -1359,6 +1368,18 @@ pub struct TrieSqlCursor<'a> {
     block_id: u32,
 }
 
+impl<T: MarfTrieId> TrieStorageConnection<'_, T> {
+    /// Resolve hash commitments without constructing reverse entries for every backpointer.
+    fn hash_cursor(&mut self) -> TrieSqlHashMapCursor<'_, T> {
+        TrieSqlHashMapCursor {
+            db: &self.db,
+            cache: self.cache,
+            unconfirmed: self.data.unconfirmed,
+        }
+    }
+}
+
+/// A forward-only block hash reader for child commitments.
 pub struct TrieSqlHashMapCursor<'a, T: MarfTrieId> {
     db: &'a Connection,
     cache: &'a mut BlockHashCache<T>,
@@ -1903,6 +1924,12 @@ impl<T: MarfTrieId> TrieFileStorage<T> {
 
         ret.load_squash_info()?;
         Ok(ret)
+    }
+
+    /// Seed and inspect both directions of the block hash cache in storage tests.
+    #[cfg(test)]
+    pub fn block_hash_cache_mut(&mut self) -> &mut BlockHashCache<T> {
+        &mut self.cache
     }
 
     #[cfg(test)]

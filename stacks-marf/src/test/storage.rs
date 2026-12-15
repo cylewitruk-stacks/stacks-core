@@ -18,9 +18,11 @@ use std::collections::VecDeque;
 use std::io::{Seek, SeekFrom};
 use std::{assert_matches, fs};
 
+use rusqlite::params;
 use tempfile::tempdir;
 
 use super::*;
+use crate::cache::BlockHashCache;
 use crate::*;
 
 fn ptrs_cmp(p1: &[TriePtr], p2: &[TriePtr]) -> bool {
@@ -346,6 +348,144 @@ fn load_store_trie_4_16_unique_compression_enabled_unconfirmed_stable() {
 #[test]
 fn load_store_trie_4_48_same_compression_enabled_roundtrip() {
     load_store_trie_m_n_same_with_compression(4, 48, true, true);
+}
+
+/// Store a single block at ID 7 in a confirmed or unconfirmed database.
+fn storage_with_hash(
+    hash: &BlockHeaderHash,
+    unconfirmed: bool,
+) -> TrieFileStorage<BlockHeaderHash> {
+    let storage = if unconfirmed {
+        TrieFileStorage::open_unconfirmed(":memory:", MARFOpenOpts::default())
+    } else {
+        TrieFileStorage::new_memory(MARFOpenOpts::default())
+    }
+    .unwrap();
+
+    storage
+        .sqlite_conn()
+        .execute(
+            "INSERT INTO marf_data (block_id, block_hash, data, unconfirmed) VALUES (7, ?1, zeroblob(0), ?2)",
+            params![hash, unconfirmed],
+        )
+        .unwrap();
+
+    storage
+}
+
+/// Sealing must resolve a backpointer without caching the reverse lookup.
+#[test]
+fn seal_backpointer_lookup_keeps_reverse_unpublished() {
+    let hash = BlockHeaderHash([7; 32]);
+    let mut storage = storage_with_hash(&hash, false);
+    let mut node = TrieNodeType::Node4(TrieNode4::new(&[]));
+    assert!(node.insert(&TriePtr::new_backptr(TrieNodeID::Node4 as u8, 9, 123, 7)));
+
+    // Compute the expected hash with the ordinary consensus encoder.
+    let mut bytes = Vec::new();
+    node.write_consensus_bytes(&mut storage, &mut bytes)
+        .unwrap();
+    for ptr in node.ptrs() {
+        let child = if ptr.is_empty() {
+            TrieHash::EMPTY
+        } else {
+            TrieHash(hash.0)
+        };
+        bytes.extend_from_slice(child.as_bytes());
+    }
+
+    let expected = TrieHash(TrieHasher::digest(&bytes).into());
+
+    // The encoder touched the cache. Start sealing with a cold lookup.
+    *storage.block_hash_cache_mut() = BlockHashCache::new();
+    let mut ram = TrieRAM::new(
+        &BlockHeaderHash([0x11; 32]),
+        1,
+        &BlockHeaderHash::sentinel(),
+    );
+    ram.write_nodetype(0, &node, TrieHash::EMPTY).unwrap();
+
+    {
+        let mut tx = storage.transaction().unwrap();
+        assert_eq!(ram.test_trie_root_hash(&mut tx).unwrap(), expected);
+    }
+
+    assert_eq!(
+        storage.block_hash_cache_mut().ref_block_hash(7),
+        Some(&hash)
+    );
+    assert_eq!(storage.block_hash_cache_mut().load_block_id(&hash), None);
+}
+
+/// The first reverse lookup caches the ID for subsequent reads.
+#[test]
+fn confirmed_reverse_lookup_promotes_forward_entry() {
+    let hash = BlockHeaderHash([7; 32]);
+    let mut storage = storage_with_hash(&hash, false);
+
+    storage
+        .block_hash_cache_mut()
+        .get_block_hash_forward_only(7, |_| Ok::<_, ()>(hash.clone()))
+        .unwrap();
+    assert_eq!(storage.block_hash_cache_mut().load_block_id(&hash), None);
+
+    assert_eq!(storage.get_block_id_caching(&hash).unwrap(), 7);
+    assert_eq!(storage.block_hash_cache_mut().load_block_id(&hash), Some(7));
+
+    // Remove the row so only a cached ID can satisfy the next lookup.
+    storage
+        .sqlite_conn()
+        .execute("DELETE FROM marf_data", [])
+        .unwrap();
+    assert_eq!(storage.get_block_id_caching(&hash).unwrap(), 7);
+}
+
+/// Unconfirmed lookups must consult SQLite even when the hash is cached.
+#[test]
+fn unconfirmed_reverse_lookup_bypasses_forward_entry() {
+    let hash = BlockHeaderHash([7; 32]);
+    let mut storage = storage_with_hash(&hash, true);
+
+    storage
+        .block_hash_cache_mut()
+        .get_block_hash_forward_only(7, |_| Ok::<_, ()>(hash.clone()))
+        .unwrap();
+
+    assert_eq!(storage.get_block_id_caching(&hash).unwrap(), 7);
+    assert_eq!(storage.block_hash_cache_mut().load_block_id(&hash), None);
+
+    // The next lookup must notice that the unconfirmed row is gone.
+    storage
+        .sqlite_conn()
+        .execute("DELETE FROM marf_data", [])
+        .unwrap();
+    assert!(storage.get_block_id_caching(&hash).is_err());
+    assert_eq!(storage.block_hash_cache_mut().load_block_id(&hash), None);
+}
+
+/// A conflicting hash must leave both cache directions unchanged.
+#[test]
+fn reverse_lookup_rejects_conflicting_forward_hash() {
+    let hash = BlockHeaderHash([7; 32]);
+    let other = BlockHeaderHash([8; 32]);
+    let mut storage = storage_with_hash(&hash, false);
+
+    storage
+        .block_hash_cache_mut()
+        .get_block_hash_forward_only(7, |_| Ok::<_, ()>(other.clone()))
+        .unwrap();
+
+    assert_matches!(
+        storage.get_block_id_caching(&hash),
+        Err(Error::CorruptionError(_))
+    );
+
+    assert_eq!(
+        storage.block_hash_cache_mut().ref_block_hash(7),
+        Some(&other)
+    );
+    assert_eq!(storage.block_hash_cache_mut().load_block_id(&hash), None);
+    assert_eq!(storage.block_hash_cache_mut().load_block_id(&other), None);
 }
 
 fn large_offset_required_nodes(per_node_size: u64) -> u64 {
