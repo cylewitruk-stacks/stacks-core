@@ -3964,6 +3964,49 @@ fn read_write_leaf() {
     assert_eq!(rres.unwrap(), (TrieNodeType::Leaf(leaf), hash));
 }
 
+/// Resolved-hash encoding must preserve every consensus byte for every branch size.
+#[test]
+fn resolved_child_hash_consensus_bytes_match() {
+    let mut map = TrieFileStorage::<BlockHeaderHash>::new_memory(MARFOpenOpts::default()).unwrap();
+    let block_id =
+        trie_sql::write_trie_blob(map.sqlite_conn(), &BlockHeaderHash([0xa5; 32]), &[]).unwrap();
+
+    let mut nodes = [
+        TrieNodeType::Node4(TrieNode4::new(&[3, 4])),
+        TrieNodeType::Node16(TrieNode16::new(&[3, 4])),
+        TrieNodeType::Node48(Box::new(TrieNode48::new(&[3, 4]))),
+        TrieNodeType::Node256(Box::new(TrieNode256::new(&[3, 4]))),
+    ];
+
+    for node in &mut nodes {
+        let back = TriePtr::new_backptr(TrieNodeID::Node4 as u8, 9, 123, block_id);
+        assert!(node.insert(&back));
+        assert!(node.insert(&TriePtr::new(TrieNodeID::Leaf as u8, 10, 1)));
+
+        // Use a distinct nonzero value to catch local hashes leaking into pointer bytes.
+        let hashes: Vec<_> = node
+            .ptrs()
+            .iter()
+            .map(|p| {
+                if is_backptr(p.id()) {
+                    TrieHash([0xa5; 32])
+                } else {
+                    TrieHash([0x55; 32])
+                }
+            })
+            .collect();
+
+        let mut old = Vec::new();
+        node.write_consensus_bytes(&mut map, &mut old).unwrap();
+
+        let mut new = Vec::new();
+        node.write_consensus_bytes_with_child_hashes(&hashes, &mut new)
+            .unwrap();
+
+        assert_eq!(old, new);
+    }
+}
+
 #[test]
 fn read_write_node4_hashes() {
     let marf_opts = MARFOpenOpts::default();

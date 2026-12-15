@@ -638,6 +638,15 @@ impl<T: MarfTrieId> TrieRAM<T> {
         }
     }
 
+    /// Compute the trie root before folding in MARF ancestor hashes.
+    #[cfg(test)]
+    pub fn test_trie_root_hash(
+        &mut self,
+        storage_tx: &mut TrieStorageTransaction<T>,
+    ) -> Result<TrieHash, Error> {
+        self.calculate_node_hashes(storage_tx, 0)
+    }
+
     #[cfg(test)]
     pub fn test_inner_seal(
         &mut self,
@@ -660,79 +669,76 @@ impl<T: MarfTrieId> TrieRAM<T> {
         Ok(())
     }
 
-    /// Recursively calculate all node hashes in this `TrieRAM`.  The top-most call to this method
-    /// should pass `0` for `node_ptr`, since this is the pointer to the root node.  Returns the
-    /// node hash for the `TrieNode` at `node_ptr`.
-    /// If the given `storage_tx`'s hash calculation mode is set to
-    /// `TrieHashCalculationMode::Deferred`, then this method will also store each non-leaf node's
-    /// hash.
+    /// Hash children before their parent without cloning or removing trie nodes.
+    /// Deferred mode stores intermediate hashes. Verification leaves them intact.
     fn calculate_node_hashes(
         &mut self,
         storage_tx: &mut TrieStorageTransaction<T>,
-        node_ptr: u32, // in-memory index is always a u32
+        node_ptr: u32,
     ) -> Result<TrieHash, Error> {
-        let (node, node_hash) = self.get_nodetype(node_ptr)?.to_owned();
+        let (node, node_hash) = self.get_nodetype(node_ptr)?;
         if node.is_leaf() {
-            // base case: we already have the hash of the leaf, so return it.
-            Ok(node_hash)
-        } else {
-            // inductive case: calculate children hashes, hash them, and return that hash.
-            let mut hasher = TrieHasher::new();
-            let empty_node_hash = TrieHash::EMPTY;
+            return Ok(*node_hash);
+        }
 
-            node.write_consensus_bytes(storage_tx, &mut hasher)
-                .expect("IO Failure pushing to hasher.");
+        match node.max_ptrs() {
+            4 => self.calculate_branch_hashes::<4>(storage_tx, node_ptr),
+            16 => self.calculate_branch_hashes::<16>(storage_tx, node_ptr),
+            48 => self.calculate_branch_hashes::<48>(storage_tx, node_ptr),
+            256 => self.calculate_branch_hashes::<256>(storage_tx, node_ptr),
+            _ => unreachable!("Invalid branch capacity"),
+        }
+    }
 
-            // calculate the hashes of this node's children, and store them if they're in the
-            // same trie.
-            for ptr in node.ptrs().iter() {
-                if ptr.is_empty() {
-                    // hash of empty string
-                    hasher.write_all(empty_node_hash.as_bytes())?;
-                } else if !is_backptr(ptr.id()) {
-                    let child_idx = ptr.try_ptr_into_u32()?;
-                    // hash is the hash of this node's children
-                    let node_hash = self.calculate_node_hashes(storage_tx, child_idx)?;
+    /// Allocate space for the actual branch size at each level of recursion.
+    #[inline(never)]
+    fn calculate_branch_hashes<const N: usize>(
+        &mut self,
+        storage_tx: &mut TrieStorageTransaction<T>,
+        node_ptr: u32,
+    ) -> Result<TrieHash, Error> {
+        // Copy just the pointers so recursive calls can borrow the trie mutably.
+        let node = &self.get_nodetype(node_ptr)?.0;
+        let ptrs: [TriePtr; N] = node
+            .ptrs()
+            .try_into()
+            .expect("branch capacity matches the selected hash traversal");
 
-                    trace!(
-                        "calculate_node_hashes({:?}): at chr {} ptr {}: {:?} {:?}",
-                        &self.block_header,
-                        ptr.chr(),
-                        ptr.ptr(),
-                        &node_hash,
-                        node
-                    );
-                    hasher.write_all(node_hash.as_bytes())?;
-
-                    if TrieHashCalculationMode::Deferred == storage_tx.deref().hash_calculation_mode
-                        && ptr.id() != TrieNodeID::Leaf as u8
-                    {
-                        // need to store this hash too, since we deferred calculation
-                        self.write_node_hash(child_idx, node_hash)?;
-                    }
-                } else {
-                    // hash is that of the block that contains this node
-                    let block_hash = storage_tx.get_block_hash_caching(ptr.back_block())?;
-                    trace!(
-                        "calculate_node_hashes({:?}): at chr {} bkptr {}: {:?} {:?}",
-                        &self.block_header,
-                        ptr.chr(),
-                        ptr.ptr(),
-                        &block_hash,
-                        node
-                    );
-                    hasher.write_all(block_hash.as_bytes())?;
-                }
+        let mut child_hashes = [TrieHash::EMPTY; N];
+        for (ptr, hash) in ptrs.iter().zip(&mut child_hashes) {
+            if ptr.is_empty() {
+                continue;
             }
 
-            let node_hash = {
-                let mut buf = [0u8; 32];
-                buf.copy_from_slice(hasher.finalize().as_slice());
-                TrieHash(buf)
-            };
+            if is_backptr(ptr.id()) {
+                // A backpointer commits to the ancestor block's hash.
+                hash.0.copy_from_slice(
+                    storage_tx
+                        .get_block_hash_caching(ptr.back_block())?
+                        .as_bytes(),
+                );
+            } else {
+                let child_idx = ptr.try_ptr_into_u32()?;
+                *hash = self.calculate_node_hashes(storage_tx, child_idx)?;
 
-            Ok(node_hash)
+                if storage_tx.hash_calculation_mode == TrieHashCalculationMode::Deferred
+                    && ptr.id() != TrieNodeID::Leaf as u8
+                {
+                    self.write_node_hash(child_idx, *hash)?;
+                }
+            }
         }
+
+        // Consensus encoding puts the branch metadata before the child hashes.
+        let node = &self.get_nodetype(node_ptr)?.0;
+        let mut hasher = TrieHasher::new();
+        node.write_consensus_bytes_with_child_hashes(&child_hashes, &mut hasher)?;
+
+        for hash in &child_hashes {
+            hasher.write_all(hash.as_bytes())?;
+        }
+
+        Ok(TrieHash(hasher.finalize().into()))
     }
 
     /// Walk through the buffered TrieNodes and dump them to f.
